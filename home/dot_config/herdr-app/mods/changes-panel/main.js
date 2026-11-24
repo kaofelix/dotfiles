@@ -1214,7 +1214,8 @@ export default class ChangesPanel extends View {
       .when(searchable, (el) => el.child(div().p(4).child(Input.new(this.menuInput).h(30).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12.5))))
       .when(!options.length, (el) => el.child(div().px(10).py(8).text_size(12).text_color(t.dim).child("Nothing matches.")))
       .child(v_flex().id("menu-options").max_h(MENU_LIST_H).overflow_y_scrollbar().gap(1).children(options.map((o, i) =>
-        h_flex().id(`option-${i}`).min_h(28).px(8).py(4).gap(8).items_center().rounded(5).cursor_pointer()
+        // flex_none: in the capped, scrolling list a row would shrink to min_h, and its hint spill over the next.
+        h_flex().id(`option-${i}`).flex_none().min_h(28).px(8).py(4).gap(8).items_center().rounded(5).cursor_pointer()
           .when(i === this.menuIndex, (el) => el.bg(t.hover)).hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => o.pick(cx))
           .child(div().w(14).flex_none().text_color(t.foreground).when(Boolean(o.current), (el) => el.child(icon("check", 12))))
