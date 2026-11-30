@@ -129,4 +129,62 @@ describe("kubernetes model", () => {
     expect(matchesQuery(pg, "is:ok -worker")).toBe(true);
     expect(matchesQuery(pg, "is:failing")).toBe(false);
   });
+
+  test("folds owner-referenced services, PVCs and policies into suspended custom resources and groups idle fleets", () => {
+    const suspendedStatus = { conditions: [{ type: "Suspended", status: "True", reason: "PodTerminated" }, { type: "Ready", status: "False", reason: "SandboxSuspended" }] };
+    const g = buildGraph([
+      obj("StatefulSet", "openshell", "openshell", { spec: { replicas: 1, ...tpl({ app: "openshell" }, [{ name: "gw" }]) }, status: { readyReplicas: 1 } }),
+      obj("Sandbox", "openshell", "sb-idle-1", { apiVersion: "agents.x-k8s.io/v1alpha1", labels: { "openshell.ai/managed-by": "openshell" }, status: suspendedStatus }),
+      obj("Sandbox", "openshell", "sb-idle-2", { apiVersion: "agents.x-k8s.io/v1alpha1", labels: { "openshell.ai/managed-by": "openshell" }, status: suspendedStatus }),
+      obj("Service", "openshell", "os-sup-1", { owner: ["Sandbox", "sb-idle-1"], labels: { "openshell.ai/managed-by": "openshell" }, spec: { selector: { pair: "1", role: "supervisor" }, ports: [{ port: 5500 }] } }),
+      obj("Service", "openshell", "os-sup-2", { owner: ["Sandbox", "sb-idle-2"], labels: { "openshell.ai/managed-by": "openshell" }, spec: { selector: { pair: "2", role: "supervisor" }, ports: [{ port: 5500 }] } }),
+      obj("PersistentVolumeClaim", "openshell", "ws-1", { owner: ["Sandbox", "sb-idle-1"], status: { phase: "Bound" } }),
+      obj("NetworkPolicy", "openshell", "ctrl-1", { owner: ["Sandbox", "sb-idle-1"], spec: { podSelector: { matchLabels: { pair: "1" } }, policyTypes: ["Ingress", "Egress"] } }),
+    ]);
+    expect(g.nodes.some(n => n.kind === "Service")).toBe(false);
+    const sb1 = g.nodes.find(n => n.name === "sb-idle-1");
+    expect(sb1.services.map(s => s.metadata.name)).toEqual(["os-sup-1"]);
+    expect(sb1.pvcs.map(p => p.metadata.name)).toEqual(["ws-1"]);
+    expect(sb1.policies).toEqual(["ctrl-1"]);
+    expect(health(sb1)).toMatchObject({ state: "idle", reason: "Suspended", ready: null, desired: null });
+
+    const vis = visibleGraph(g, {});
+    const fleet = vis.nodes.find(n => n.fleet);
+    expect(fleet.name).toBe("2 sandboxes");
+    expect(fleet.fleet.map(m => m.name)).toEqual(["sb-idle-1", "sb-idle-2"]);
+    expect(vis.edges.some(e => e.from.endsWith("/openshell") && e.to === fleet.id && e.kinds.has("manages"))).toBe(true);
+
+    const expanded = visibleGraph(g, { expandedFleets: new Set([fleet.id]) });
+    expect(expanded.nodes.some(n => n.fleet)).toBe(false);
+    expect(expanded.nodes.filter(n => n.kind === "Sandbox").length).toBe(2);
+  });
+
+  test("records selectable namespace metadata with policies, configmaps and volumes", () => {
+    const loom = graph.nsInfo.get("loom");
+    expect(loom).toBeTruthy();
+    expect(loom.id).toBe("Namespace/loom/loom");
+    expect(loom.isolated).toBe(true);
+    expect(loom.policies.map(p => p.name).sort()).toEqual(["default-deny-ingress", "postgres-from-loom"]);
+    const deny = loom.policies.find(p => p.name === "default-deny-ingress");
+    expect(deny.selector).toBe("all pods");
+    expect(deny.allows).toEqual([]);
+    const pgPol = loom.policies.find(p => p.name === "postgres-from-loom");
+    expect(pgPol.allows[0].port).toBe("5432");
+    expect(pgPol.allows[0].peers).toContain("Deployment/loom/loomd");
+    expect(loom.configMaps.map(c => c.metadata.name)).toEqual(["loom-config"]);
+    expect(loom.pvcs.map(p => p.metadata.name)).toEqual(["data-postgres-0"]);
+  });
+
+  test("wraps large single-rank fan-outs across multiple sub-columns to bound band height", () => {
+    const many = [obj("Deployment", "ns", "hub", { spec: { replicas: 1 } })];
+    for (let i = 0; i < 9; i++) {
+      many.push(obj("Deployment", "ns", `leaf-${i}`, { labels: { "app.kubernetes.io/managed-by": "hub" }, spec: { replicas: 1 } }));
+    }
+    const g = buildGraph(many);
+    const v = visibleGraph(g, {});
+    const l = layoutGraph(v.nodes, v.edges);
+    const xs = new Set(v.nodes.filter(n => n.name.startsWith("leaf-")).map(n => l.pos.get(n.id).x));
+    expect(xs.size).toBe(3);
+    expect(l.bands[0].h).toBeLessThan(350);
+  });
 });

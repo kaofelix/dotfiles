@@ -5,7 +5,7 @@
 // Props: { repo?, on?, context? } pins a folder, machine and kubectl context; without them it follows the focused
 // pane and kubectl's current context. { select } opens a workload's details by name; { view: "list" } starts in the list.
 import { View, div, svg, PathBuilder } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, Select, Popup } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, Select, Popup, Popover, Scrollbar, ScrollHandle } from "gpui-base";
 import { spaces, panes, focused, exec, theme, settings, props, nextCommand, run } from "herdr";
 import { BOX, SHORT_KIND, SYSTEM_NAMESPACES, age, buildGraph, health, images, layoutGraph, visibleGraph } from "./model.js";
 
@@ -71,15 +71,22 @@ shell)
   case $a in y|Y) k -n "$ns" debug -it "$pod" --image=busybox:1.37 --profile=general $( [ -n "$c" ] && echo --target="$c" ) -- sh; hold "debug session ended" 0 ;; esac
   exit 0 ;;
 esac`;
-const errorText = (r) => (r.stderr || r.stdout || "kubectl failed").trim().split("\n").filter(l => !/^E\d{4} /.test(l) || true).slice(-3).join("\n");
+const rawError = (r) => (r.stderr || r.stdout || "kubectl failed").trim();
+const errorText = (r) => {
+  const lines = rawError(r).split("\n").map(l => l.trim()).filter(Boolean);
+  const clean = lines.filter(l => !/^[EWI]\d{4} /.test(l));
+  return (clean.length ? clean : lines).slice(-3).join("\n");
+};
 
 const alpha = (c, a) => (/^#[0-9a-f]{6}$/i.test(c) ? c + a : c);
 
 export default class Kube extends View {
   init(_props, cx) {
     this.graph = null; this.items = []; this.selected = null; this.detailOpen = false; this.events = null;
-    this.width = 0; this.status = "loading"; this.error = null; this.query = ""; this.expanded = new Set();
+    this.width = 0; this.status = "loading"; this.error = null; this.errorFull = null; this.errorOpen = false; this.query = ""; this.expanded = new Set();
     this.handle = cx.focus_handle();
+    this.listScroll = ScrollHandle.new();
+    this.rowIndex = new Map();
     // The context dropdown: its trigger and its list take the keyboard in turn.
     this.ctxTrigger = cx.focus_handle(); this.ctxList = cx.focus_handle(); this.ctxHot = 0;
     this.filter = InputState.new({ placeholder: "Filter  name · ns:loom · kind:deploy · is:failing · image:postgres · app=web · -term" });
@@ -116,7 +123,7 @@ export default class Kube extends View {
     this.prefs = { view: "map", showSystem: false, context: null, ...saved, hidden: new Set(saved.hidden ?? []) };
     if (props()?.context) this.prefs.context = props().context;
     if (props()?.view) this.prefs.view = props().view;
-    this.graph = null; this.items = []; this.signature = null; this.selected = null; this.detailOpen = false; this.error = null; this.status = "loading";
+    this.graph = null; this.items = []; this.signature = null; this.selected = null; this.detailOpen = false; this.error = null; this.errorFull = null; this.errorOpen = false; this.status = "loading";
     const key = this.key;
     cx.spawn(async (cx) => {
       try {
@@ -145,20 +152,22 @@ export default class Kube extends View {
     if (this.loading) return;
     this.loading = true;
     const key = this.key, context = this.context();
+    let reloadForKinds = false;
     try {
       const r = await kubectl([...this.ctxArgs(), "get", KINDS + (this.extraKinds ? "," + this.extraKinds : ""), "-A", "-o", "json", "--request-timeout=10s"], this.opts(30000));
       if (this.key !== key || this.context() !== context) return;
       if (r.code !== 0) {
         // A custom kind we added may have gone; retry without them next time.
         if (this.extraKinds && /the server doesn't have a resource type/.test(r.stderr)) this.extraKinds = null;
-        this.error = errorText(r); this.status = this.graph ? "ready" : "error"; return;
+        this.error = errorText(r); this.errorFull = rawError(r); this.status = this.graph ? "ready" : "error"; return;
       }
-      if (r.stdout === this.signature) { this.error = null; return; }
+      if (r.stdout === this.signature) { this.error = null; this.errorFull = null; this.errorOpen = false; return; }
       const data = json(r.stdout);
-      if (!data?.items) { this.error = "kubectl returned something that isn't a list"; return; }
-      this.signature = r.stdout; this.items = data.items; this.error = null; this.status = "ready";
+      if (!data?.items) { this.error = "kubectl returned something that isn't a list"; this.errorFull = this.error; return; }
+      this.signature = r.stdout; this.items = data.items; this.error = null; this.errorFull = null; this.errorOpen = false; this.status = "ready";
       this.graph = buildGraph(data.items);
-      this.addOwnerKinds(data.items);
+      reloadForKinds = this.addOwnerKinds(data.items);
+      this.visible();
       if (this.selected && !this.graph.byId.has(this.selected)) { this.selected = null; this.detailOpen = false; }
       const want = props()?.select;
       if (want && !this.openedProp) {
@@ -167,11 +176,14 @@ export default class Kube extends View {
       }
       if (this.detailOpen && this.selected) this.fetchEvents(cx);
     } catch (e) {
-      if (this.key === key) { this.error = String(e?.message ?? e); if (!this.graph) this.status = "error"; }
-    } finally { this.loading = false; cx.notify(); }
+      if (this.key === key) { this.error = String(e?.message ?? e); this.errorFull = this.error; if (!this.graph) this.status = "error"; }
+    } finally {
+      this.loading = false; cx.notify();
+      if (reloadForKinds && this.key === key) this.load(cx);
+    }
   }
 
-  // Pods owned by custom resources (Agent Sandbox's Sandbox, say): fetch those kinds too, for their status.
+  // Pods or services owned by custom resources (Agent Sandbox's Sandbox, say): fetch those kinds too, for their status.
   addOwnerKinds(items) {
     const kinds = new Set((this.extraKinds ?? "").split(",").filter(Boolean));
     const before = kinds.size;
@@ -180,7 +192,8 @@ export default class Kube extends View {
       if (!group || /(^|\.)k8s\.io$/.test(group) && !group.includes("x-k8s") || group === "apps" || group === "batch") continue;
       kinds.add(ref.kind.toLowerCase() + "." + group);
     }
-    if (kinds.size !== before) { this.extraKinds = [...kinds].join(","); this.signature = null; }
+    if (kinds.size !== before) { this.extraKinds = [...kinds].join(","); this.signature = null; return true; }
+    return false;
   }
 
   fetchEvents(cx) {
@@ -193,7 +206,7 @@ export default class Kube extends View {
         const d = json(r.stdout);
         if (this.key !== key || this.selected !== id || !d?.items) return;
         const names = new Set([n.name, ...n.pods.map(p => p.metadata.name)]);
-        const ours = d.items.filter(e => names.has(e.involvedObject?.name) || e.involvedObject?.name?.startsWith(n.name + "-"));
+        const ours = n.kind === "Namespace" ? d.items : d.items.filter(e => names.has(e.involvedObject?.name) || e.involvedObject?.name?.startsWith(n.name + "-"));
         const when = (e) => Date.parse(e.lastTimestamp ?? e.eventTime ?? e.metadata?.creationTimestamp ?? "") || 0;
         this.events = { id, list: ours.sort((a, b) => when(b) - when(a)).slice(0, 25), when };
         cx.notify();
@@ -205,7 +218,7 @@ export default class Kube extends View {
 
   visible() {
     if (!this.graph) return { nodes: [], edges: [] };
-    return visibleGraph(this.graph, { showSystem: this.prefs.showSystem, hidden: this.prefs.hidden, query: this.query });
+    return visibleGraph(this.graph, { showSystem: this.prefs.showSystem, hidden: this.prefs.hidden, query: this.query, expandedFleets: this.expanded });
   }
 
   select(id, cx, open = false) {
@@ -228,6 +241,8 @@ export default class Kube extends View {
     if (!ids.length) return;
     const at = ids.indexOf(this.selected);
     const next = ids[Math.max(0, Math.min(ids.length - 1, at < 0 ? (delta > 0 ? 0 : ids.length - 1) : at + delta))];
+    const idx = this.rowIndex?.get(next);
+    if (this.prefs.view === "list" && idx !== undefined) this.listScroll.scroll_to_item(idx);
     this.select(next, cx);
   }
 
@@ -243,7 +258,7 @@ export default class Kube extends View {
 
   pickContext(c, cx) {
     if (c === this.context()) return this.setPicking(false, cx);
-    this.prefs.context = c; this.picking = false; this.handle.focus(); this.savePrefs(); this.graph = null; this.signature = null; this.status = "loading"; this.extraKinds = null; this.selected = null; this.detailOpen = false; cx.notify(); this.load(cx);
+    this.prefs.context = c; this.picking = false; this.handle.focus(); this.savePrefs(); this.graph = null; this.signature = null; this.status = "loading"; this.extraKinds = null; this.selected = null; this.detailOpen = false; this.error = null; this.errorFull = null; this.errorOpen = false; cx.notify(); this.load(cx);
   }
 
   // kubectl in a pane below this one. Terminal panes close when their program exits, so every command runs in
@@ -267,6 +282,7 @@ export default class Kube extends View {
     this.terminal("shell", [ns, pod.metadata.name, c, labels]);
   }
   describe(n) {
+    if (n.kind === "Namespace") return this.terminal("page", ["describe", "namespace", n.name]);
     const ref = n.obj?.apiVersion?.includes("/") && !["apps", "batch"].includes(n.obj.apiVersion.split("/")[0]) ? n.kind.toLowerCase() + "." + n.obj.apiVersion.split("/")[0] : n.kind.toLowerCase();
     this.terminal("page", ["describe", "-n", n.ns, ref, n.name]);
   }
@@ -287,7 +303,7 @@ export default class Kube extends View {
       ".": () => this.toggleSystem(cx),
       "l": () => n && this.logs(n), "d": () => n && this.describe(n), "s": () => n?.pods[0] && this.shell(n.pods[0], n),
       "c": () => n && cx.write_to_clipboard(n.name),
-      "escape": () => { if (this.picking) this.setPicking(false, cx); else if (this.detailOpen) this.closeDetail(cx); else if (this.query) { this.filter.set_value(""); this.query = ""; cx.notify(); } else return false; },
+      "escape": () => { if (this.picking) this.setPicking(false, cx); else if (this.errorOpen) { this.errorOpen = false; cx.notify(); } else if (this.detailOpen) this.closeDetail(cx); else if (this.query) { this.filter.set_value(""); this.query = ""; cx.notify(); } else return false; },
     };
     const fn = actions[k];
     if (!fn || fn() === false) return;
@@ -297,7 +313,8 @@ export default class Kube extends View {
   // Look
 
   stateColor(state, t) { return { ok: t.done, degraded: t.working, failing: t.blocked, idle: t.dim }[state] ?? t.muted; }
-  kindColor(kind, t) { return { Deployment: t.ansi4, StatefulSet: t.ansi5, DaemonSet: t.ansi6, CronJob: t.ansi3, Job: t.ansi3, Service: t.ansi2, Ingress: t.ansi2 }[kind] ?? t.ansi13 ?? t.accent; }
+  kindColor(kind, t) { return { Deployment: t.ansi4, StatefulSet: t.ansi5, DaemonSet: t.ansi6, CronJob: t.ansi3, Job: t.ansi3, Service: t.ansi2, Ingress: t.ansi2, Namespace: t.accent }[kind] ?? t.ansi13 ?? t.accent; }
+  roleIcon(n) { return n.kind === "Ingress" || n.kind === "Service" ? "globe" : n.kind === "StatefulSet" || (n.pvcs?.length > 0 && n.kind !== "Sandbox" && !n.fleet) ? "database" : ["Deployment", "DaemonSet", "CronJob", "Job"].includes(n.kind) ? "layers" : "box"; }
   edgeColor(kinds, t) { return kinds.has("manages") ? t.ansi5 : kinds.has("routes") ? t.ansi2 : kinds.has("calls") ? t.accent : t.dim; }
 
   chip(label, color, t) {
@@ -318,12 +335,13 @@ export default class Kube extends View {
       .when(Boolean(icon), el => el.child(svg(ICON(icon)).size(12))).child(label);
   }
 
-  header(t) {
+  header(t, mono) {
     const ctx = this.context();
     return h_flex().h(34).flex_none().px(10).gap(8).items_center().border_b(1).border_color(t.border)
       .child(svg(ICON("kube")).size(15).flex_none().text_color(t.accent))
       .child(div().font_semibold().child("Kubernetes"))
       .child(this.contextDropdown(ctx, t))
+      .when(Boolean(this.error && this.status !== "nokubectl" && this.status !== "nocontext"), el => el.child(this.errorPopover(t, mono)))
       .child(div().flex_1())
       .when(this.status === "ready", el => el
         .child(h_flex().flex_none().rounded(6).border_1().border_color(t.border).overflow_hidden()
@@ -331,6 +349,28 @@ export default class Kube extends View {
           .child(this.segment("kube-view-list", "List", this.prefs.view === "list", (cx) => this.setView("list", cx), t))))
       .child(this.iconButton("kube-reload", "reload", "Reload (r)", (cx) => { this.signature = null; this.load(cx); }, t))
       .when(this.loading, el => el.child(svg(ICON("reload")).size(12).flex_none().text_color(t.dim).spin(900)));
+  }
+
+  errorPopover(t, mono) {
+    const open = Boolean(this.errorOpen), full = this.errorFull || this.error || "";
+    const trigger = h_flex().id("kube-error-chip").h(20).px(7).gap(5).flex_none().items_center().rounded(10).cursor_pointer().text_size(11)
+      .border_1().border_color(alpha(t.blocked, "55")).text_color(t.muted)
+      .when(open, el => el.bg(t.hover)).hover(s => s.bg(t.hover).text_color(t.foreground))
+      .child(div().size(6).flex_none().rounded(3).bg(t.blocked))
+      .child("offline");
+    return Popover.new("kube-error").anchor("top_left").open(open)
+      .on_open_change((o, cx) => { this.errorOpen = o; cx.notify(); })
+      .trigger(trigger)
+      .content(v_flex().id("kube-error-popover").mt(4).p(10).gap(8).min_w(280).max_w(460).rounded(8)
+        .border_1().border_color(t.border).bg(t.popover).shadow_md().text_size(12)
+        .child(h_flex().gap(6).items_center()
+          .child(div().size(7).flex_none().rounded(4).bg(t.blocked))
+          .child(div().flex_1().font_semibold().text_color(t.foreground).child("Cluster unreachable"))
+          .child(this.iconButton("kube-error-copy", "copy", "Copy error", (cx) => cx.write_to_clipboard(full), t)))
+        .child(div().text_color(t.foreground).text_size(11.5).child(this.error))
+        .when(Boolean(full && full !== this.error), el => el.child(
+          v_flex().id("kube-error-full").max_h(160).overflow_y_scrollbar().p(8).rounded(5).bg(t.surface)
+            .font_family(mono).text_size(10.5).text_color(t.dim).child(full))));
   }
 
   segment(id, label, on, onClick, t) {
@@ -401,15 +441,24 @@ export default class Kube extends View {
     const v = this.visible();
     if (!v.nodes.length) return this.empty(t);
     const l = this.layout = layoutGraph(v.nodes, v.edges);
-    const sel = this.selected, near = new Set();
-    if (sel) for (const e of v.edges) if (e.from === sel || e.to === sel) { near.add(e.from); near.add(e.to); }
+    const sel = this.selected, selNode = sel ? this.graph.byId.get(sel) : null;
+    const selNs = selNode?.kind === "Namespace" ? selNode.ns : null;
+    const near = new Set();
+    if (selNs) {
+      for (const n of v.nodes) if (n.ns === selNs) near.add(n.id);
+      for (const e of v.edges) if (near.has(e.from) || near.has(e.to)) { near.add(e.from); near.add(e.to); }
+    } else if (sel) {
+      for (const e of v.edges) if (e.from === sel || e.to === sel) { near.add(e.from); near.add(e.to); }
+    }
     const groups = new Map(), labels = [];
     for (const e of v.edges) {
       const a = l.pos.get(e.from), b = l.pos.get(e.to);
       if (!a || !b) continue;
-      const hot = sel && (e.from === sel || e.to === sel), dimmed = sel && !hot;
       const dashed = !e.kinds.has("calls") && !e.kinds.has("manages") && !e.kinds.has("routes");
-      const color = alpha(this.edgeColor(e.kinds, t), dimmed ? "40" : hot ? "ff" : "b0");
+      if (dashed && this.prefs.hidePolicyEdges) continue;
+      const hot = selNs ? (this.graph.byId.get(e.from)?.ns === selNs || this.graph.byId.get(e.to)?.ns === selNs) : Boolean(sel && (e.from === sel || e.to === sel));
+      const dimmed = Boolean(sel) && !hot;
+      const color = alpha(this.edgeColor(e.kinds, t), dimmed ? "35" : hot ? "ff" : dashed ? "60" : "b8");
       const gk = color + (dashed ? "-d" : "") + (hot ? "-h" : "");
       if (!groups.has(gk)) groups.set(gk, { color, dashed, width: hot ? 2 : 1.4, lines: [], heads: [] });
       const g = groups.get(gk);
@@ -429,7 +478,7 @@ export default class Kube extends View {
         mx = (x1 + x2) / 2; my = (y1 + y2) / 2 - 8;
       }
       const ports = [...e.ports].filter(Boolean);
-      if (ports.length && !dimmed) labels.push(div().absolute().left(mx - 22).top(my - 4).w(44).flex().justify_center()
+      if (ports.length && !dimmed && (!dashed || hot)) labels.push(div().absolute().left(mx - 22).top(my - 4).w(44).flex().justify_center()
         .child(div().px(4).rounded(3).bg(t.background).text_size(10).font_family(mono).text_color(hot ? t.foreground : t.dim).child(":" + ports.join(","))));
     }
     const layers = [];
@@ -442,33 +491,68 @@ export default class Kube extends View {
       for (const tri of g.heads) f = f.add_polygon(tri, true);
       layers.push(window.paint_path(f.build(), g.color).absolute().top(0).left(0).w(l.width).h(l.height + 30));
     }
-    const bands = l.bands.map(b => div().absolute().left(BOX.margin).top(b.y).w(l.width - BOX.margin * 2).h(b.h).rounded(8)
-      .bg(alpha(t.surface, "c0")).border_1().border_color(t.border)
-      .child(h_flex().absolute().left(10).top(7).gap(6).items_center().text_size(11).text_color(t.dim)
-        .child(div().font_semibold().text_color(t.muted).child(b.ns))
-        .when(this.graph.nodes.some(n => n.ns === b.ns && n.isolated), el => el.child(div().child("· ingress isolated by policy")))));
-    const boxes = v.nodes.map(n => {
+    const bands = l.bands.map(b => {
+      const nsId = "Namespace/" + b.ns + "/" + b.ns, info = this.graph.nsInfo?.get(b.ns);
+      const bandSel = sel === nsId;
+      const polCount = (info?.policies ?? []).filter(p => !p.ownedBy).length;
+      const pvcCount = info?.pvcs?.length ?? 0, cmCount = info?.configMaps?.length ?? 0;
+      return div().id("kube-band-" + b.ns).absolute().left(BOX.margin).top(b.y).w(l.width - BOX.margin * 2).h(b.h).rounded(8).cursor_pointer()
+        .bg(bandSel ? alpha(t.selected, "40") : alpha(t.surface, "c0")).border_1().border_color(bandSel ? t.accent : t.border)
+        .hover(s => s.border_color(t.accent))
+        .on_click((_e, cx) => { this.handle.focus(); this.select(nsId, cx, true); })
+        .child(h_flex().absolute().left(10).right(10).top(6).gap(6).items_center().text_size(11).text_color(t.dim)
+          .child(div().font_semibold().text_color(bandSel ? t.foreground : t.muted).child(b.ns))
+          .when(Boolean(info?.isolated), el => el.child(h_flex().gap(4).px(5).h(16).items_center().rounded(4).bg(t.raised).border_1().border_color(t.border).text_size(10).text_color(t.muted)
+            .child(svg(ICON("shield")).size(10).text_color(t.accent))
+            .child("ingress isolated" + (polCount ? " · " + polCount + (polCount === 1 ? " policy" : " policies") : ""))))
+          .when(!info?.isolated && polCount > 0, el => el.child(div().text_size(10.5).text_color(t.dim).child("· " + polCount + (polCount === 1 ? " policy" : " policies"))))
+          .child(div().flex_1())
+          .when(pvcCount > 0, el => el.child(h_flex().gap(3).items_center().text_size(10.5).text_color(t.dim).child(svg(ICON("database")).size(10)).child(pvcCount + " vol")))
+          .when(cmCount > 0, el => el.child(div().text_size(10.5).text_color(t.dim).child(cmCount + " cfg"))));
+    });
+    const boxes = v.nodes.flatMap(n => {
       const p = l.pos.get(n.id), h = health(n), selected = n.id === sel, faded = sel && !selected && !near.has(n.id);
       const ports = [...new Set(n.services.flatMap(s => (s.spec?.ports ?? []).map(x => x.port)))].slice(0, 3);
-      const facts = [h.desired != null ? h.ready + "/" + h.desired : null, ports.length ? ":" + ports.join(",") : null,
-        n.pvcs.length ? n.pvcs.length + " vol" : null, h.restarts ? "↻" + h.restarts : null].filter(Boolean).join("  ·  ");
-      return v_flex().id("kube-node-" + n.id).tooltip(n.kind + " " + n.ns + "/" + n.name).absolute().left(p.x).top(p.y).w(p.w).h(p.h).px(9).py(7).gap(3).rounded(7).cursor_pointer()
+      const isEntry = n.kind === "Ingress" || n.kind === "Service", radius = isEntry ? 16 : 8;
+      const kColor = this.kindColor(n.kind, t);
+      const stripeColor = h.state === "failing" ? t.blocked : h.state === "degraded" ? t.working : kColor;
+      const reasonColor = h.state === "failing" ? t.blocked : h.state === "degraded" ? t.working : t.dim;
+      const subText = h.reason ? h.reason : images(n)[0]?.split("/").pop()?.slice(0, 26) || (isEntry && ports.length ? "entrypoint" : "");
+      const card = h_flex().id("kube-node-" + n.id).tooltip(n.kind + " " + n.ns + "/" + n.name).absolute().left(p.x).top(p.y).w(p.w).h(p.h).pl(6).rounded(radius).cursor_pointer()
         .bg(selected ? t.selected : t.background).border_1().border_color(selected ? t.accent : h.state === "failing" ? t.blocked : t.input)
-        .when(Boolean(faded), el => el.opacity(0.45)).hover(s => s.border_color(t.accent))
-        .on_click((e, cx) => { this.handle.focus(); this.select(n.id, cx, true); })
-        .child(h_flex().gap(6).items_center()
-          .child(div().size(7).flex_none().rounded(4).bg(this.stateColor(h.state, t)))
-          .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().child(n.name))
-          .when(n.isolated, el => el.child(svg(ICON("shield")).size(11).flex_none().text_color(t.dim)))
-          .child(div().flex_none().text_size(10).text_color(this.kindColor(n.kind, t)).child(SHORT_KIND[n.kind] ?? n.kind.toLowerCase())))
-        .child(div().pl(13).truncate().text_size(11).text_color(h.reason ? t.blocked : t.dim).child(h.reason ? h.reason + (facts ? "  ·  " + facts : "") : facts || images(n)[0]?.split("/").pop() || ""));
+        .when(Boolean(n.fleet), el => el.border_dashed())
+        .when(Boolean(faded), el => el.opacity(0.42)).hover(s => s.border_color(t.accent))
+        .on_click((_e, cx) => { cx.stop_propagation(); this.handle.focus(); this.select(n.id, cx, true); })
+        .child(div().w(3).h(p.h - 16).rounded(2).flex_none().bg(stripeColor))
+        .child(v_flex().flex_1().min_w(0).h_full().pl(7).pr(8).py(6).justify_between()
+          .child(h_flex().gap(5).items_center()
+            .child(div().size(6).flex_none().rounded(3).bg(this.stateColor(h.state, t)))
+            .child(svg(ICON(this.roleIcon(n))).size(11).flex_none().text_color(kColor))
+            .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().child(n.name))
+            .when(Boolean(n.fleet), el => el.child(div().flex_none().px(4).rounded(3).bg(t.raised).text_size(10).text_color(t.muted).child(n.fleet.length + "×")))
+            .when(h.desired != null, el => el.child(div().flex_none().px(4).rounded(3).bg(t.surface).text_size(10).font_family(mono).text_color(h.ready < h.desired ? t.working : t.muted).child(h.ready + "/" + h.desired)))
+            .when(n.isolated, el => el.child(svg(ICON("shield")).size(11).flex_none().text_color(t.dim))))
+          .child(h_flex().gap(5).items_center().text_size(10.5)
+            .child(div().flex_none().text_size(10).text_color(kColor).child(SHORT_KIND[n.kind] ?? n.kind.toLowerCase()))
+            .when(n.pvcs.length > 0 && !n.fleet, el => el.child(h_flex().flex_none().gap(2).items_center().text_color(t.muted).child(svg(ICON("database")).size(9)).child(String(n.pvcs.length))))
+            .when(ports.length > 0 && !n.fleet, el => el.child(div().flex_none().font_family(mono).text_size(10).text_color(t.muted).child(":" + ports.join(","))))
+            .when(h.restarts > 0, el => el.child(div().flex_none().text_color(t.working).child("↻" + h.restarts)))
+            .child(div().flex_1().min_w(0).truncate().text_right().text_size(10.5).text_color(h.reason ? reasonColor : t.dim).child(subText))));
+      if (!n.fleet) return [card];
+      const stackBack = div().absolute().left(p.x + 3).top(p.y + 3).w(p.w).h(p.h).rounded(radius).bg(t.background).border_1().border_color(t.border).border_dashed().when(Boolean(faded), el => el.opacity(0.35));
+      return [stackBack, card];
     });
-    const legend = h_flex().gap(12).px(16).pb(10).text_size(10.5).text_color(t.dim)
+    const legend = h_flex().flex_none().gap(12).px(16).pb(10).text_size(10.5).text_color(t.dim)
       .child(this.legendItem("calls (config)", t.accent, false, t)).child(this.legendItem("manages", t.ansi5, false, t))
-      .child(this.legendItem("allowed by policy", t.muted, true, t)).child(h_flex().gap(4).items_center().child(svg(ICON("shield")).size(10)).child("ingress isolated"));
-    return v_flex().id("kube-map").flex_1().min_h(0).min_w(0).overflow_scrollbar()
-      .child(div().relative().flex_none().w(l.width).h(l.height + 30).children([...bands, ...layers, ...labels, ...boxes]))
-      .child(legend);
+      .child(div().id("kube-toggle-policy-edges").cursor_pointer().opacity(this.prefs.hidePolicyEdges ? 0.45 : 1).tooltip("Click to show/hide policy edges")
+        .on_click((_e, cx) => { this.prefs.hidePolicyEdges = !this.prefs.hidePolicyEdges; this.savePrefs(); cx.notify(); })
+        .child(this.legendItem("allowed by policy", t.muted, true, t)))
+      .child(h_flex().gap(4).items_center().child(svg(ICON("shield")).size(10)).child("ingress isolated (click band for policies)"));
+    return v_flex().relative().flex_1().min_h(0).min_w(0).overflow_hidden()
+      .child(v_flex().id("kube-map").size_full().overflow_scroll()
+        .child(div().relative().flex_none().w(l.width).h(l.height + 30).children([...bands, ...layers, ...labels, ...boxes]))
+        .child(legend))
+      .child(Scrollbar.new("kube-map").absolute().inset_0());
   }
 
   legendItem(label, color, dashed, t) {
@@ -485,14 +569,22 @@ export default class Kube extends View {
     const v = this.visible();
     if (!v.nodes.length) return this.empty(t);
     const rows = [];
+    this.rowIndex.clear();
     let ns = null;
     for (const n of v.nodes) {
       if (n.ns !== ns) {
         ns = n.ns;
-        rows.push(div().h(26).mt(4).px(12).flex().items_center().text_size(11).font_semibold().text_color(t.muted).child(ns.toUpperCase()));
+        const nsId = "Namespace/" + ns + "/" + ns, info = this.graph.nsInfo?.get(ns), nsSel = this.selected === nsId;
+        rows.push(h_flex().id("kube-ns-row-" + ns).h(26).flex_none().mt(4).mx(4).px(8).gap(6).items_center().rounded(5).cursor_pointer()
+          .when(nsSel, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
+          .on_click((_e, cx) => { this.handle.focus(); this.select(nsId, cx, true); })
+          .child(div().text_size(11).font_semibold().text_color(t.muted).child(ns.toUpperCase()))
+          .when(Boolean(info?.isolated), el => el.child(svg(ICON("shield")).size(11).text_color(t.accent)))
+          .when(Boolean(info?.policies?.length), el => el.child(div().text_size(10.5).text_color(t.dim).child(info.policies.filter(p => !p.ownedBy).length + " policies"))));
       }
       const h = health(n), sel = n.id === this.selected, open = this.expanded.has(n.id);
-      rows.push(h_flex().id("kube-row-" + n.id).h(30).mx(4).pl(8).pr(10).gap(7).items_center().rounded(6).cursor_pointer()
+      this.rowIndex.set(n.id, rows.length);
+      rows.push(h_flex().id("kube-row-" + n.id).h(30).flex_none().mx(4).pl(8).pr(10).gap(7).items_center().rounded(6).cursor_pointer()
         .when(sel, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
         .on_click((_e, cx) => { this.handle.focus(); this.select(n.id, cx, true); })
         .child(n.pods.length ? div().id("kube-fold-" + n.id).size(16).flex_none().flex().items_center().justify_center().rounded(4).text_color(t.dim).hover(s => s.bg(t.border))
@@ -501,14 +593,14 @@ export default class Kube extends View {
         .child(div().size(7).flex_none().rounded(4).bg(this.stateColor(h.state, t)))
         .child(div().flex_none().w(52).text_size(10.5).text_color(this.kindColor(n.kind, t)).child(SHORT_KIND[n.kind] ?? n.kind.toLowerCase()))
         .child(div().flex_1().min_w(0).truncate().text_size(13).child(n.name))
-        .when(Boolean(h.reason), el => el.child(div().flex_none().text_size(11).text_color(t.blocked).child(h.reason)))
+        .when(Boolean(h.reason), el => el.child(div().flex_none().text_size(11).text_color(h.state === "failing" ? t.blocked : h.state === "degraded" ? t.working : t.dim).child(h.reason)))
         .when(this.width > 560, el => el.child(div().flex_none().max_w(200).truncate().text_size(11).font_family(mono).text_color(t.dim).child(images(n)[0]?.split("/").pop()?.slice(0, 40) ?? "")))
         .child(div().flex_none().w(36).text_right().text_size(11.5).text_color(t.muted).child(h.desired != null ? h.ready + "/" + h.desired : ""))
         .child(div().flex_none().w(34).text_right().text_size(11).text_color(h.restarts ? t.working : t.dim).child(h.restarts ? "↻" + h.restarts : ""))
         .child(div().flex_none().w(34).text_right().text_size(11).text_color(t.dim).child(age(n.obj?.metadata?.creationTimestamp ?? n.pods[0]?.metadata?.creationTimestamp))));
       if (open) for (const p of n.pods) rows.push(this.podRow(p, t, mono, 36));
     }
-    return v_flex().id("kube-list").flex_1().min_h(0).overflow_y_scrollbar().py(4).children(rows);
+    return v_flex().id("kube-list").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.listScroll).py(4).children(rows);
   }
 
   podRow(p, t, mono, indent = 0) {
@@ -517,7 +609,7 @@ export default class Kube extends View {
     const waiting = cs.map(c => c.state?.waiting?.reason ?? c.state?.terminated?.reason).find(Boolean);
     const phase = waiting ?? p.status?.phase ?? "";
     const ok = phase === "Running" && readyCount === cs.length || phase === "Succeeded";
-    return h_flex().id("kube-pod-" + p.metadata.namespace + "-" + p.metadata.name).h(26).pl(8 + indent).pr(10).mx(4).gap(7).items_center().rounded(5)
+    return h_flex().id("kube-pod-" + p.metadata.namespace + "-" + p.metadata.name).h(26).flex_none().pl(8 + indent).pr(10).mx(4).gap(7).items_center().rounded(5)
       .child(div().size(6).flex_none().rounded(3).bg(ok ? t.done : phase === "Pending" || phase === "ContainerCreating" ? t.working : t.blocked))
       .child(div().flex_1().min_w(0).truncate().text_size(12).font_family(mono).text_color(t.muted).child(p.metadata.name))
       .child(div().flex_none().text_size(11).text_color(ok ? t.dim : t.blocked).child(phase))
@@ -547,10 +639,71 @@ export default class Kube extends View {
       .child(div().flex_1().min_w(0).truncate().text_right().text_size(11).text_color(t.dim).child(sub ?? ""));
   }
 
+  namespaceDetailView(n, t, mono) {
+    const nodes = this.graph.nodes.filter(w => w.ns === n.ns);
+    const okCount = nodes.filter(w => health(w).state === "ok").length;
+    const topPolicies = (n.policies ?? []).filter(p => !p.ownedBy);
+    const ownedPolicies = (n.policies ?? []).filter(p => p.ownedBy);
+    const mountedClaims = new Set(nodes.flatMap(w => w.pvcs.map(p => p.metadata.name)));
+    const nameOf = (id) => { const o = this.graph.byId.get(id); return o ? (o.ns !== n.ns ? o.ns + "/" : "") + o.name : id; };
+    return v_flex().id("kube-detail").flex_1().min_h(0).min_w(0).overflow_y_scrollbar()
+      .child(v_flex().p(14).gap(14)
+        .child(v_flex().gap(6)
+          .child(h_flex().gap(6).items_center()
+            .child(this.iconButton("kube-back", "arrow-left", "Close (esc)", (cx) => this.closeDetail(cx), t))
+            .child(svg(ICON(n.isolated ? "shield" : "kube")).size(13).flex_none().text_color(t.accent))
+            .child(div().text_size(12).text_color(t.accent).child("Namespace"))
+            .child(div().flex_1())
+            .child(this.iconButton("kube-copy", "copy", "Copy name (c)", (cx) => cx.write_to_clipboard(n.name), t)))
+          .child(div().text_size(16).font_semibold().child(n.name))
+          .child(h_flex().gap(5).flex_wrap()
+            .child(this.chip(okCount + "/" + nodes.length + " workloads ready", okCount === nodes.length ? t.done : t.working, t))
+            .when(n.isolated, el => el.child(this.chip("ingress isolated", t.accent, t)))
+            .when(topPolicies.length > 0, el => el.child(this.chip(topPolicies.length + (topPolicies.length === 1 ? " policy" : " policies"), t.muted, t)))
+            .when((n.pvcs?.length ?? 0) > 0, el => el.child(this.chip(n.pvcs.length + " vol", t.muted, t)))
+            .when((n.configMaps?.length ?? 0) > 0, el => el.child(this.chip(n.configMaps.length + " cfg", t.muted, t))))
+          .child(h_flex().gap(6).flex_wrap().pt(2)
+            .child(this.textButton("kube-describe", "Describe", "kubectl describe namespace (d)", () => this.describe(n), t, "list"))))
+        .when(topPolicies.length + ownedPolicies.length > 0, el => el.child(this.section("Network policies (" + topPolicies.length + ")", v_flex().gap(8)
+          .children(topPolicies.map(pol => v_flex().p(8).gap(4).rounded(6).bg(t.surface).border_1().border_color(t.border)
+            .child(h_flex().gap(6).items_center()
+              .child(svg(ICON("shield")).size(11).flex_none().text_color(t.accent))
+              .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(12).font_semibold().child(pol.name))
+              .child(div().flex_none().text_size(10.5).text_color(t.dim).child(pol.types.join(" + "))))
+            .child(div().text_size(11).text_color(t.muted).child("Applies to: " + (pol.targets.length ? pol.targets.map(nameOf).join(", ") : pol.selector)))
+            .when(pol.types.includes("Ingress") && pol.allows.length === 0, el => el.child(div().text_size(11).text_color(t.working).child("Denies all ingress unless allowed by another policy")))
+            .children(pol.allows.map(a => div().text_size(11).text_color(t.dim).child("Allows: " + (a.peers.length ? a.peers.map(nameOf).join(", ") : a.selector) + (a.port ? " on :" + a.port : ""))))))
+          .when(ownedPolicies.length > 0, el => el.child(div().text_size(11).text_color(t.dim).child("+ " + ownedPolicies.length + " per-instance policies attached to their workloads"))), t)))
+        .when((n.ingresses?.length ?? 0) > 0, el => el.child(this.section("Ingresses", v_flex().gap(3).children(n.ingresses.map(ing => {
+          const rules = (ing.spec?.rules ?? []).flatMap(r => (r.http?.paths ?? []).map(p => (r.host ?? "*") + (p.path ?? "/") + " → " + (p.backend?.service?.name ?? "")));
+          return this.kv(ing.metadata.name, rules.join(", ") || "default backend", t, mono);
+        })), t)))
+        .when(nodes.length > 0, el => el.child(this.section("Workloads (" + nodes.length + ")", v_flex().children(nodes.map(w => {
+          const wh = health(w);
+          const sub = [w.kind, wh.desired != null ? wh.ready + "/" + wh.desired : wh.reason ?? wh.state].filter(Boolean).join(" · ");
+          return this.link("kube-ns-w-" + w.id, w.name, sub, t, (cx) => this.select(w.id, cx, true));
+        })), t)))
+        .when((n.pvcs?.length ?? 0) > 0, el => el.child(this.section("Volumes (" + n.pvcs.length + ")", v_flex().gap(3).children(n.pvcs.map(p => {
+          const shared = !mountedClaims.has(p.metadata.name);
+          return this.kv(p.metadata.name, [p.status?.phase, p.status?.capacity?.storage, shared ? "unmounted / shared" : null, p.spec?.storageClassName].filter(Boolean).join("  ·  "), t);
+        })), t)))
+        .when((n.configMaps?.length ?? 0) > 0, el => el.child(this.section("ConfigMaps (" + n.configMaps.length + ")", v_flex().gap(3).children(n.configMaps.map(cm => {
+          const keys = Object.keys(cm.data ?? {});
+          return this.kv(cm.metadata.name, keys.length ? keys.slice(0, 4).join(", ") + (keys.length > 4 ? " (+" + (keys.length - 4) + ")" : "") : "empty", t, mono);
+        })), t)))
+        .child(this.section("Events", this.events?.id === n.id ? (this.events.list.length ? v_flex().gap(4).children(this.events.list.map(e =>
+          h_flex().gap(8).items_start().text_size(11.5)
+            .child(div().w(34).flex_none().text_color(t.dim).child(age(new Date(this.events.when(e)).toISOString())))
+            .child(div().w(70).flex_none().truncate().text_color(e.type === "Warning" ? t.blocked : t.muted).child(e.reason ?? ""))
+            .child(div().flex_1().min_w(0).text_color(t.foreground).child((e.involvedObject?.name ? e.involvedObject.name + ": " : "") + (e.message ?? "")))))
+          : div().text_size(12).text_color(t.dim).child("No recent events.")) : div().text_size(12).text_color(t.dim).child("Loading events…"), t)));
+  }
+
   detailView(t, mono) {
     const n = this.graph.byId.get(this.selected);
     if (!n) return div().p(16).text_color(t.dim).child("This workload is gone.");
-    const h = health(n), all = this.graph.edges;
+    if (n.kind === "Namespace") return this.namespaceDetailView(n, t, mono);
+    const h = health(n), all = n.fleet ? this.visible().edges : this.graph.edges;
     const out = all.filter(e => e.from === n.id), inn = all.filter(e => e.to === n.id);
     const nameOf = (id) => { const o = this.graph.byId.get(id); return o ? (o.ns !== n.ns ? o.ns + "/" : "") + o.name : id; };
     const describeEdge = (e) => [[...e.kinds].join(", "), [...e.via].join(", "), [...e.ports].filter(Boolean).map(p => ":" + p).join(" ")].filter(Boolean).join(" · ");
@@ -563,7 +716,7 @@ export default class Kube extends View {
           .child(h_flex().gap(6).items_center()
             .child(this.iconButton("kube-back", "arrow-left", "Close (esc)", (cx) => this.closeDetail(cx), t))
             .child(div().size(8).flex_none().rounded(4).bg(this.stateColor(h.state, t)))
-            .child(div().text_size(12).text_color(this.kindColor(n.kind, t)).child(n.kind))
+            .child(div().text_size(12).text_color(this.kindColor(n.kind, t)).child(n.fleet ? n.kind + " fleet" : n.kind))
             .child(div().text_size(12).text_color(t.dim).child(n.ns))
             .child(div().flex_1())
             .child(this.iconButton("kube-copy", "copy", "Copy name (c)", (cx) => cx.write_to_clipboard(n.name), t)))
@@ -572,13 +725,17 @@ export default class Kube extends View {
             .child(this.chip(h.state, this.stateColor(h.state, t), t))
             .when(h.desired != null, el => el.child(this.chip(h.ready + "/" + h.desired + " ready", t.muted, t)))
             .when(h.restarts > 0, el => el.child(this.chip(h.restarts + " restarts", t.working, t)))
-            .when(Boolean(h.reason), el => el.child(this.chip(h.reason, t.blocked, t)))
+            .when(Boolean(h.reason), el => el.child(this.chip(h.reason, h.state === "failing" ? t.blocked : h.state === "degraded" ? t.working : t.muted, t)))
             .when(n.isolated, el => el.child(this.chip("ingress isolated", t.dim, t)))
             .children(n.hpas.map(a => this.chip("HPA " + (a.spec?.minReplicas ?? 1) + "–" + a.spec?.maxReplicas, t.ansi3, t))))
           .child(h_flex().gap(6).flex_wrap().pt(2)
+            .when(Boolean(n.fleet), el => el.child(this.textButton("kube-fleet-expand", "Expand in map", "Show each resource separately", (cx) => { this.expanded.add(n.id); this.selected = n.fleet[0]?.id ?? null; cx.notify(); }, t, "list")))
+            .when(Boolean(n.fleetId && this.expanded.has(n.fleetId)), el => el.child(this.textButton("kube-fleet-collapse", "Group idle", "Collapse idle siblings into one fleet card", (cx) => { this.expanded.delete(n.fleetId); this.selected = n.fleetId; cx.notify(); }, t, "list")))
             .when(n.pods.length > 0, el => el.child(this.textButton("kube-logs", "Logs", "Follow logs in a pane (l)", () => this.logs(n), t, "logs")))
             .when(n.pods.length > 0, el => el.child(this.textButton("kube-shell", "Shell", "Shell in " + n.pods[0].metadata.name + " (s)", () => this.shell(n.pods[0], n), t, "terminal")))
-            .child(this.textButton("kube-describe", "Describe", "kubectl describe in a pane (d)", () => this.describe(n), t, "list"))))
+            .when(!n.fleet, el => el.child(this.textButton("kube-describe", "Describe", "kubectl describe in a pane (d)", () => this.describe(n), t, "list")))))
+        .when(Boolean(n.fleet?.length), el => el.child(this.section("Members (" + n.fleet.length + ")", v_flex()
+          .children((n.fleet ?? []).map(m => this.link("kube-member-" + m.id, m.name, [m.services.length ? m.services.length + " svc" : null, m.pvcs.length ? m.pvcs.length + " vol" : null, age(m.obj?.metadata?.creationTimestamp)].filter(Boolean).join(" · "), t, (cx) => { this.expanded.add(n.id); this.select(m.id, cx, true); }))), t)))
         .when(out.length + inn.length > 0, el => el.child(this.section("Connections", v_flex()
           .children(out.map(e => this.link("kube-out-" + e.key, "→ " + nameOf(e.to), describeEdge(e), t, (cx) => this.select(e.to, cx, true))))
           .children(inn.map(e => this.link("kube-in-" + e.key, "← " + nameOf(e.from), describeEdge(e), t, (cx) => this.select(e.from, cx, true)))), t)))
@@ -651,11 +808,10 @@ export default class Kube extends View {
         .when(!detail || wide, el => el.child(main))
         .when(Boolean(detail), el => el.child(v_flex().h_full().min_w(0).when(wide, el => el.w(400).flex_none().border_l(1).border_color(t.border)).when(!wide, el => el.flex_1())
           .child(this.detailView(t, mono))));
-      if (this.error) body = v_flex().flex_1().min_h(0).child(div().px(10).py(4).text_size(11).text_color(t.blocked).child(this.error)).child(body);
     }
     return v_flex().id("kube").track_focus(this.handle).on_key_down((e, cx) => this.onKey(e, cx))
       .on_size_change((s, cx) => { if (this.width !== s.width) { this.width = s.width; cx.notify(); } })
       .size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
-      .child(this.header(t)).child(body);
+      .child(this.header(t, mono)).child(body);
   }
 }
