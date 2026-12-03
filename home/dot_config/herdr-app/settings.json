@@ -9,5 +9,17 @@
   "theme": {
     "light": "paper",
     "dark": "nord"
+  },
+  "layouts": {
+    "main": {
+      "sidebar_button": "hide",
+      "space_marks": "color",
+      "helpers": "show"
+    },
+    "main-flat": {
+      "sidebar_button": "hide",
+      "space_marks": "color",
+      "helpers": "show"
+    }
   }
 }

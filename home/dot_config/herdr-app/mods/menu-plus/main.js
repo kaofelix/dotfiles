@@ -10,7 +10,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { run, props, closeOverlay, openOverlay, theme, keys, terminals, spaces, panes, exec } from "herdr";
+import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec } from "herdr";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 function place(s) {
@@ -52,27 +52,23 @@ function items(p, git) {
   const tg = p.target ?? {};
   switch (p.tab) {
     case "pane": {
-      // A kept sub-agent can go back under its parent, still running.
       const all = terminals();
       const term = all.find((t) => t.address === tg.terminal);
-      const parent = term?.parent && all.find((t) => t.address === term.parent);
-      // Once they go to the program, Shift+right-click still opens this menu.
-      const toProgram = term?.labels?.["herdr.right-click"] === "program";
-      // A terminal shown outside a tab (a layout terminal block, a window) has
-      // no pane to split, zoom or close: its pane is the block's id.
-      const inTab = panes().some((pane) => pane.pane === tg.pane);
+      const inTab = panes().some((x) => x.pane === tg.pane && x.tab);
+      const parent = term?.parent ? all.find((t) => t.address === term.parent) : null;
       return [
         ...(inTab
           ? [
+              ["Rename", "pane.rename", { pane: tg.pane }],
               ["Split right", "pane.split", { direction: "right", pane: tg.pane }],
               ["Split down", "pane.split", { direction: "down", pane: tg.pane }],
               ["Zoom", "pane.zoom", { pane: tg.pane }],
             ]
           : []),
-        ...(term
+        ...(term?.mouse_grabbed
           ? [
-              toProgram
-                ? ["Use Herdr right-click menu", "terminal.right_click", { terminal: term.address, to: "menu" }]
+              term.right_click === "program"
+                ? ["Open Herdr menu on right-click", "terminal.right_click", { terminal: term.address, to: "herdr" }]
                 : ["Send right-clicks to pane", "terminal.right_click", { terminal: term.address, to: "program" }],
             ]
           : []),
@@ -100,19 +96,69 @@ function items(p, git) {
       ];
     default:
       return [
-        ["New space", "space.new", {}],
-        ["Keybinds", "app.help", {}],
-        ["Theme: graphite", "app.theme", { name: "graphite" }],
-        ["Theme: ink", "app.theme", { name: "ink" }],
-        ["Theme: moss", "app.theme", { name: "moss" }],
-        ["Theme: atom one dark", "app.theme", { name: "atom-one-dark" }],
+        ["New tab", "tab.new"],
+        ["New space", "space.new"],
+        ["Command palette", "app.palette"],
+        ["Light / Dark", "app.theme", { mode: "toggle" }],
+        ["Theme: Paper", "app.theme", { name: "paper" }],
+        ["Theme: Graphite", "app.theme", { name: "graphite" }],
+        ["Theme: Phosphor", "app.theme", { name: "phosphor" }],
+        ["Settings", "app.settings"],
+        ["Keyboard shortcuts", "app.help"],
       ];
   }
 }
 
-function menuIcon(command) {
-  const name = command.endsWith(".close") ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "copy" ? "files" : command === "worktree" ? "git-branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? "panel-right" : command === "pane.zoom" ? "square" : "terminal";
+function menuIcon(command, args) {
+  const name = command.endsWith(".close") ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "copy" ? "files" : command === "worktree" ? "git-branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? (args?.direction === "down" ? "panel-bottom" : "panel-right") : command === "pane.zoom" ? "square" : "terminal";
   return `mods/workspace-chrome/${name}.svg`;
+}
+
+function formatShortcut(keys, mac) {
+  const labels = mac
+    ? { control: "⌃", alt: "⌥", shift: "⇧", platform: "⌘", function: "Fn" }
+    : { control: "Ctrl", alt: "Alt", shift: "⇧", platform: "Super", function: "Fn" };
+  const modifier = new Map([
+    ["ctrl", "control"], ["alt", "alt"], ["shift", "shift"], ["fn", "function"],
+    ["cmd", "platform"], ["super", "platform"], ["win", "platform"],
+    ["secondary", mac ? "platform" : "control"],
+  ]);
+  const keyLabels = new Map([...Object.entries(labels), ["escape", "Esc"], ["pageup", "Page Up"], ["pagedown", "Page Down"]]);
+  const lowerAscii = text => text.replace(/[A-Z]/g, letter => letter.toLowerCase());
+
+  return (keys ?? "").split(/\p{White_Space}+/u).filter(Boolean).map(stroke => {
+    const parts = stroke.split("-");
+    const held = new Set();
+    let key;
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      const lower = lowerAscii(part);
+      const mod = modifier.get(lower);
+      if (mod) {
+        held.add(mod);
+      } else if (i === parts.length - 1) {
+        if (/^[A-Z]$/.test(part)) held.add("shift");
+        key = lower;
+      } else if (parts[i + 1] === "" && stroke.endsWith("-")) {
+        key = "-";
+        break;
+      } else if (parts[i + 1].length > 1 && parts[i + 1].startsWith(">")) {
+        key = part;
+        i++;
+      } else {
+        return stroke;
+      }
+    }
+    // A modifier-only stroke presses the first held key in GPUI's priority order.
+    if (key === undefined) {
+      key = ["shift", "control", "alt", "platform", "function"].find(mod => held.has(mod));
+      if (key === undefined) return stroke;
+      held.delete(key);
+    }
+    const first = [...key][0] ?? "";
+    const label = keyLabels.get(key) ?? first.toUpperCase() + key.slice(first.length);
+    return [...Object.keys(labels).filter(mod => held.has(mod)).map(mod => labels[mod]), label].join(mac ? "" : " ");
+  }).join(", ");
 }
 
 // The key bound to a command, for the hint on the right.
@@ -120,7 +166,7 @@ function shortcut(name, args) {
   // `pane.split:right` binds pane.split with { direction: "right" }.
   const value = args && Object.values(args)[0];
   const k = keys().find((b) => b.section === "global" && (b.action === name || b.action === `${name}:${value}`));
-  return k ? k.keys : "";
+  return formatShortcut(k?.keys, window()?.platform === "macos");
 }
 
 export default class Menu extends View {
@@ -130,13 +176,11 @@ export default class Menu extends View {
     this.handle = cx.focus_handle();
     this.handle.focus();
     const p = props();
-    const space = p?.tab === "space" && spaces().find((s) => s.id === p.target?.id);
-    const folder = space && place(space);
-    if (folder)
-      cx.spawn(async (cx) => {
-        this.git = await checkout(folder, space.machine).catch(() => null);
-        cx.notify();
-      });
+    if (p?.tab === "space") {
+      const s = spaces().find((x) => x.id === p.target?.id);
+      const folder = s && place(s);
+      if (folder) cx.spawn(async (cx) => { this.git = await checkout(folder, s.machine); cx.notify(); });
+    }
   }
 
   choose(i, cx) {
@@ -183,7 +227,7 @@ export default class Menu extends View {
             .when(i === this.at, (el) => el.bg(t.selected))
             .hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => this.choose(i, cx))
-            .child(svg(menuIcon(it[1])).size(14).flex_none().text_color(t.muted))
+            .child(svg(menuIcon(it[1], it[2])).size(14).flex_none().text_color(t.muted))
             .child(div().flex_1().child(it[0]))
             .child(div().text_size(11).text_color(t.dim).child(shortcut(it[1], it[2])))),
         ),

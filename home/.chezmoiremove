@@ -22,3 +22,10 @@
 .agents/skills/turnstile-spin
 .agents/skills/workers-best-practices
 .agents/skills/wrangler
+
+# Retired Herdr flat clones replaced by sheet-side-flat and bare files.
+.config/herdr-app/mods/agents-flat
+.config/herdr-app/mods/files-flat
+.config/herdr-app/mods/spaces-flat
+.config/herdr-app/mods/pane-flat/*.svg
+.config/herdr-app/mods/tabs-flat/*.svg

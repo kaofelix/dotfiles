@@ -1,8 +1,8 @@
 {
   "place": "none",
-  "title": "Tabs",
+  "title": "Flat tabs",
   "cloned_from": {
     "name": "tabs",
-    "version": "0.1.11"
+    "version": "0.1.19"
   }
 }
