@@ -17,6 +17,9 @@ render() {
         mkdir -p "$destination/.agents/skills/$agent-sessions-duckdb"
         printf 'retired skill\n' > "$destination/.agents/skills/$agent-sessions-duckdb/SKILL.md"
     done
+    mkdir -p "$destination/.agents/skills/gob" "$destination/.claude/skills"
+    printf 'retired skill\n' > "$destination/.agents/skills/gob/SKILL.md"
+    ln -s "$destination/.agents/skills/gob" "$destination/.claude/skills/gob"
     mkdir -p "$destination/.agents/skills/local-unmanaged"
     touch "$destination/.agents/skills/local-unmanaged/keep"
     touch \
@@ -91,6 +94,11 @@ for target_home in "$mac" "$linux"; do
     done
     [[ -f "$target_home/.agents/skills/local-unmanaged/keep" ]]
     [[ -f "$target_home/.agents/skills/session-history-duckdb/SKILL.md" ]]
+    [[ ! -e "$target_home/.agents/skills/gob" ]]
+    [[ ! -e "$target_home/.claude/skills/gob" ]]
+    [[ ! -L "$target_home/.claude/skills/gob" ]]
+    [[ -f "$target_home/.agents/skills/hc-jobs/SKILL.md" ]]
+    [[ -L "$target_home/.claude/skills/hc-jobs" ]]
     [[ -x "$target_home/.local/bin/refresh_dotfiles" ]]
     "$target_home/.local/bin/refresh_dotfiles" --help | grep -Fq -- '--sync'
 done

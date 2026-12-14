@@ -3,6 +3,11 @@
 .pi/agent/extensions/footer
 .pi/agent/extensions/tavily
 
+# Replaced by hc-jobs; retain removal rules for existing installs.
+.agents/skills/gob
+.claude/skills/gob
+
+
 # Replaced by session-history-duckdb; retain removal rules for existing installs.
 .agents/skills/claude-sessions-duckdb
 .agents/skills/codex-sessions-duckdb
