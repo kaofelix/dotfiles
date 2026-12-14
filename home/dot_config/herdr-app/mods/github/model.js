@@ -829,3 +829,6 @@ export function age(iso, now = Date.now()) {
   if (s < 86400 * 365) return Math.floor(s / 2592000) + "mo";
   return Math.floor(s / 31536000) + "y";
 }
+
+// JSON.parse that gives null for anything unparsable.
+export const json = (t) => { try { return JSON.parse(t); } catch { return null; } };

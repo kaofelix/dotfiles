@@ -7,70 +7,21 @@
 // it stays as it was across spaces. Pinned repositories sit one click away; any other is a search in the scope list.
 // Props (optional, e.g. as a pane): { scope: "me" | "owner/name" } starts there; { kind: "pr" | "issue" } picks the list.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, TextView, ScrollHandle, Select, Popup, Avatar, AvatarImage, AvatarFallback } from "gpui-base";
-import { exec, theme, settings, props, nextCommand, openOverlay, appHome, checking, layout, panes, spaces, run } from "herdr";
-import { readFile, writeFile, readdir, mkdir, unlink } from "fs/promises";
-import { KINDS, STATES, DETAIL_QUERY, PAGE, PROJECTS_QUERY, REPOS_QUERY, MILESTONES_QUERY, MILESTONE_ITEMS_QUERY, homeRows, projectsOf, avatarFile, avatarUrl, initials, normalizeMilestones, milestoneItems, milestoneRows, subIssuesQuery, subIssuesOf, age, applyPage, buildRows, checkSummary, deserialize, emptyResult, isClosed, isLoaded,
-  isRepoScope, seedResult, kindCount, kindHasMore, kindPending, kindSettled, normalizeDetail, plan, ref, repoCounts, repoFromRemotes, repoUrl, cardLayout, rowColumns, scopeOptions, searchUrl, sectionOf, shortNames, togglePin, filterToken, hasToken, toggleToken, nodesQuery, nodesOf, mergeStatus, workPlaces, markdownBlocks, TIMELINE_QUERY, timelineOf, timelineRows, parseHttp, checksOf, rollupOf, DETAIL_V, requiredQuery, requiredOf, ciLook, readableLabel, checkRunsPath, statusesPath,
-  sectionQuery, serialize } from "./model.js";
+import { v_flex, h_flex, InputState, Input, TextView, ScrollHandle, Select, Popup } from "gpui-base";
+import { theme, settings, props, nextCommand, checking, layout, panes, run } from "herdr";
+import { gh, graphql, overloaded } from "./gh.js";
+import { cacheDir, writeJson, storeMethods } from "./store.js";
+import { avatarMethods } from "./avatars.js";
+import { localMethods } from "./local.js";
+import { json, KINDS, STATES, DETAIL_QUERY, PAGE, PROJECTS_QUERY, REPOS_QUERY, MILESTONES_QUERY, MILESTONE_ITEMS_QUERY, homeRows, projectsOf, normalizeMilestones, milestoneItems, milestoneRows, subIssuesQuery, subIssuesOf, age, applyPage, buildRows, checkSummary, deserialize, emptyResult, isClosed, isLoaded,
+  isRepoScope, seedResult, kindCount, kindHasMore, kindPending, kindSettled, normalizeDetail, plan, ref, repoCounts, repoUrl, cardLayout, rowColumns, scopeOptions, searchUrl, sectionOf, shortNames, togglePin, filterToken, hasToken, toggleToken, nodesQuery, nodesOf, mergeStatus, markdownBlocks, TIMELINE_QUERY, timelineOf, timelineRows, parseHttp, checksOf, rollupOf, DETAIL_V, requiredQuery, requiredOf, ciLook, readableLabel, checkRunsPath, statusesPath,
+  sectionQuery } from "./model.js";
 
 const ICON = (n) => "mods/github/icons/" + n + ".svg";
 const SIDEBAR_W = 180;
 const POLL_MS = 120000, TICK_MS = 15000, PARALLEL = 3;
 // An open pull request's checks are asked for this often while any is running, and every SETTLED_MS once none is.
 const CHECKS_MS = 3000, CHECKS_SETTLED_MS = 30000;
-// Results, opened items and prefs are kept in files every pane shares (localStorage is per pane, so a new pane would start
-// empty): it opens with what was shown last and refreshes behind it.
-const KEEP_RESULTS = 8, KEEP_DETAILS = 40;
-const cacheDir = () => appHome() + "/cache/github";
-// Avatars: downloaded once (curl, a few at a time) and drawn from there; image paths are relative to the app folder.
-const AVATAR_DIR = "cache/github/avatars";
-const AVATAR_FETCH = 'mkdir -p "$(dirname "$1")" && curl -fsSL -m 15 -o "$1.part" "$2" && mv "$1.part" "$1"';
-const resultFile = (key) => cacheDir() + "/result-" + encodeURIComponent(key) + ".json";
-async function readJson(path) { try { return json(await readFile(path, "utf8")); } catch { return null; } }
-// One write per file at a time, the latest winning, so a slow write never lands after a newer one.
-const writing = new Map();
-function writeJson(path, value) {
-  if (checking()) return;
-  const text = JSON.stringify(value), busy = writing.get(path);
-  if (busy) { busy.next = text; return; }
-  const job = { next: null };
-  writing.set(path, job);
-  (async () => {
-    try { await mkdir(cacheDir(), { recursive: true }); } catch { /* exists */ }
-    for (let t = text; t != null; t = job.next, job.next = null) {
-      try { await writeFile(path, t); } catch (e) { console.warn("github: cache: " + (e?.message ?? e)); }
-    }
-    writing.delete(path);
-  })();
-}
-// GitHub answers 502/504 when a search runs past its ~10 s budget: try that page again, smaller.
-const overloaded = (e) => /HTTP 50[234]|timed? ?out|timeout|something went wrong/i.test(String(e?.message ?? e));
-const json = (t) => { try { return JSON.parse(t); } catch { return null; } };
-
-// gh often lives in Homebrew or a version manager that the app's PATH lacks: try it directly, then with those folders.
-const via = new Map();
-const WITH_PATH = 'PATH="$HOME/.local/share/mise/shims:$HOME/.asdf/shims:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/home/linuxbrew/.linuxbrew/bin:$PATH" exec gh "$@"';
-async function gh(args, { cwd, on, timeout = 30000 } = {}) {
-  const machine = on ?? "";
-  if (via.get(machine) !== "path") {
-    try { const r = await exec("gh", args, { cwd, on, timeout }); via.set(machine, "direct"); return r; }
-    catch (e) { if (via.get(machine) === "direct") throw e; }
-  }
-  const r = await exec("sh", ["-c", WITH_PATH, "sh", ...args], { cwd, on, timeout });
-  if (r.code === 127) throw new Error("gh was not found on PATH, in mise or asdf shims, ~/.local/bin or Homebrew");
-  via.set(machine, "path");
-  return r;
-}
-async function graphql(query, vars, opts) {
-  const args = ["api", "graphql", "-f", "query=" + query];
-  // -F types numbers (Int variables); -f keeps text as text, even "123".
-  for (const [k, v] of Object.entries(vars ?? {})) args.push(typeof v === "number" ? "-F" : "-f", k + "=" + v);
-  const r = await gh(args, opts);
-  const d = json(r.stdout);
-  if (!d?.data) throw new Error((d?.errors?.[0]?.message ?? r.stderr ?? "gh api graphql failed").trim().split("\n").slice(0, 3).join("\n"));
-  return { data: d.data, error: d.errors?.[0]?.message ?? null };
-}
 
 const lower = (v) => String(v ?? "").toLowerCase();
 const stripComments = (s) => String(s ?? "").replace(/<!--[\s\S]*?-->/g, "").trim();
@@ -176,20 +127,7 @@ export default class GitHub extends View {
     });
   }
 
-  async restore() {
-    const [prefs, details, names, ms, optional] = await Promise.all([readJson(cacheDir() + "/prefs.json"), readJson(cacheDir() + "/details.json"), readdir(cacheDir()).catch(() => []), readJson(cacheDir() + "/milestones.json"), readJson(cacheDir() + "/optional.json")]);
-    if (Array.isArray(optional)) this.optional = new Map(optional);
-    for (const n of await readdir(appHome() + "/" + AVATAR_DIR).catch(() => [])) if (n.endsWith(".png")) this.avatarState.set("file:" + n, "ready");
-    for (const [k, v] of ms?.lists ?? []) this.milestones.set(k, { ...v, loading: false, error: null });
-    for (const [k, v] of ms?.items ?? []) this.msItems.set(k, { ...v, subs: v.subs ? new Map(v.subs) : null, loading: false, error: null });
-    if (prefs) { Object.assign(this.prefs, prefs); this.collapsed = new Set(this.prefs.collapsed ?? []); }
-    if (Array.isArray(details)) this.details = new Map(details);
-    const files = names.filter(n => n.startsWith("result-") && n.endsWith(".json"));
-    const saved = await Promise.all(files.map(n => readJson(cacheDir() + "/" + n)));
-    for (const x of saved) if (x?.key && x.result) this.saved.set(x.key, x);
-  }
   toggleCards(cx) { this.prefs.cards = !this.prefs.cards; this.savePrefs(); cx.notify(); }
-  savePrefs() { writeJson(cacheDir() + "/prefs.json", { ...this.prefs, collapsed: [...this.collapsed] }); }
   opts(timeout) { return { timeout }; }
   // Home is my open work, whatever the lists' state switch says.
   isHome() { return this.prefs.scope === "me" && this.prefs.view !== "list"; }
@@ -224,91 +162,6 @@ export default class GitHub extends View {
     if (e) return e.result;
     const saved = this.saved.get(key);
     return saved ? deserialize(saved.result, plan(scope, state)) : null;
-  }
-
-  persist(key) {
-    const e = this.cache.get(key);
-    if (!e || !isLoaded(e.result)) return;
-    writeJson(resultFile(key), { key, at: e.at, result: serialize(e.result) });
-    if (checking()) return;
-    // The oldest scope/state files beyond the limit go.
-    (async () => {
-      const names = (await readdir(cacheDir()).catch(() => [])).filter(n => n.startsWith("result-") && n.endsWith(".json"));
-      if (names.length <= KEEP_RESULTS) return;
-      const dated = await Promise.all(names.map(async n => ({ n, at: (await readJson(cacheDir() + "/" + n))?.at ?? 0 })));
-      for (const { n } of dated.sort((a, b) => b.at - a.at).slice(KEEP_RESULTS)) await unlink(cacheDir() + "/" + n).catch(() => {});
-    })();
-  }
-
-  // Milestones and the open work of those opened, so the tab shows them at once next time; a refresh follows.
-  persistMilestones() {
-    const keep = (m) => [...m.entries()].filter(([, v]) => v.list || v.issues).slice(-30).map(([k, v]) => [k, { ...v, subs: v.subs ? [...v.subs.entries()] : undefined, loading: undefined, error: undefined }]);
-    writeJson(cacheDir() + "/milestones.json", { lists: keep(this.milestones), items: keep(this.msItems) });
-  }
-
-  // An avatar for a login, round: a container's rounding doesn't clip an image, so the image is rounded itself. The picture once downloaded, initials until then (or if there isn't one). Hover names them.
-  avatar(id, login, t, size = 18, tip = null) {
-    if (!login) return div().w(size).flex_none();
-    const file = avatarFile(login), ready = this.avatarState.get("file:" + file) === "ready";
-    if (!ready && !this.avatarState.has(login) && !checking()) { this.avatarState.set(login, "queued"); this.avatarQueue.push(login); }
-    const pic = Avatar.new().w(size).h(size).flex_none().rounded_full().overflow_hidden().bg(t.border)
-      .fallback(AvatarFallback.new().size_full().flex().items_center().justify_center().text_size(Math.max(8, size * 0.42)).text_color(t.muted).child(initials(login)));
-    return div().id(id).flex_none().tooltip(tip ?? login).child(ready ? pic.image(AvatarImage.new(AVATAR_DIR + "/" + file).size_full().rounded(size / 2)) : pic);
-  }
-  // Several people, overlapping slightly, up to three, then "+n".
-  avatars(id, logins, t, size = 18, tip = null) {
-    const shown = logins.slice(0, 3);
-    return h_flex().id(id).flex_none().items_center().tooltip(tip ?? logins.join(", "))
-      .children(shown.map((l, n) => div().when(n > 0, el => el.ml(-4)).rounded_full().border_1().border_color(t.background).child(this.avatar(id + "-" + n, l, t, size, tip ?? logins.join(", ")))))
-      .when(logins.length > 3, el => el.child(div().ml(2).text_size(10.5).text_color(t.dim).child("+" + (logins.length - 3))));
-  }
-  fetchAvatars(cx) {
-    if (this.avatarBusy || !this.avatarQueue.length) return;
-    this.avatarBusy = true;
-    cx.spawn(async (cx) => {
-      const worker = async () => {
-        for (let login; (login = this.avatarQueue.shift());) {
-          const file = avatarFile(login);
-          const r = await exec("sh", ["-c", AVATAR_FETCH, "sh", appHome() + "/" + AVATAR_DIR + "/" + file, avatarUrl(login)], { timeout: 20000 }).catch(() => null);
-          this.avatarState.set(login, r?.code === 0 ? "ready" : "failed");
-          if (r?.code === 0) { this.avatarState.set("file:" + file, "ready"); cx.notify(); }
-        }
-      };
-      await Promise.all([worker(), worker(), worker()]);
-      this.avatarBusy = false;
-      cx.notify();
-    });
-  }
-
-  persistDetails() {
-    const entries = [...this.details.entries()].filter(([, d]) => d.detail).slice(-KEEP_DETAILS);
-    writeJson(cacheDir() + "/details.json", entries);
-  }
-
-  // Local clones, for "Review diff": each open terminal folder's git root and GitHub remote (upstream before origin).
-  // Folders are asked once; a clone in the shown space wins over one elsewhere.
-  scanCheckouts(cx) {
-    const sp = spaces(), shownSpace = sp.find(x => x.active)?.id, todo = [];
-    for (const p of panes()) {
-      if (!p.cwd) continue;
-      const space = sp.find(x => x.tabs?.some(t => t.id === p.tab));
-      const on = space?.machine ?? null, key = (on ?? "") + "|" + p.cwd;
-      if (this.probed.has(key)) continue;
-      this.probed.add(key); todo.push({ cwd: p.cwd, on, here: space?.id === shownSpace });
-    }
-    if (!todo.length || checking()) return;
-    cx.spawn(async (cx) => {
-      for (const { cwd, on, here } of todo.slice(0, 40)) {
-        const [root, remotes] = await Promise.all([
-          exec("git", ["-C", cwd, "rev-parse", "--show-toplevel"], { on, timeout: 5000 }).catch(() => null),
-          exec("git", ["-C", cwd, "remote", "-v"], { on, timeout: 5000 }).catch(() => null)]);
-        if (root?.code !== 0 || remotes?.code !== 0) continue;
-        const repo = repoFromRemotes(remotes.stdout.split("\n").filter(l => l.includes("(fetch)")));
-        if (repo) this.folderRepos.set((on ?? "") + "|" + cwd, repo);
-        if (repo && (here || !this.checkouts.has(repo))) this.checkouts.set(repo, { root: root.stdout.trim(), on });
-      }
-      cx.notify();
-    });
   }
 
   // Whether this copy is on screen: in the side panel, its stack child is active and the panel is open.
@@ -696,29 +549,6 @@ export default class GitHub extends View {
 
   copy(text, cx) { cx.write_to_clipboard(text); this.copied = text; cx.notify(); cx.timer.after(1500, (cx) => { if (this.copied === text) { this.copied = null; cx.notify(); } }); }
 
-  // Every terminal pane with a folder on a known repository and branch, from Herdr's live panes (branches update as
-  // they're switched) and the remotes scanned once per folder.
-  places() {
-    const sp = spaces(), out = [];
-    for (const p of panes()) {
-      if (!p.cwd || !p.branch || p.mod) continue;
-      const space = sp.find(x => x.tabs?.some(t => t.id === p.tab)), tab = space?.tabs.find(t => t.id === p.tab);
-      const repo = this.folderRepos.get((space?.machine ?? "") + "|" + p.cwd);
-      if (!repo || !space) continue;
-      out.push({ repo, branch: p.branch, pane: p.pane, tab: p.tab, space: space.id, spaceName: space.name, tabName: tab?.name ?? "", tabIndex: tab?.index ?? 0,
-        status: p.status ?? "idle", focused: p.focused, active: space.active && Boolean(tab?.active), changedAt: tab?.changed_at ?? 0, machine: space.machine });
-    }
-    return out;
-  }
-  workPlaces(item) { return workPlaces(item, this.places()); }
-  // Show that space and tab, and focus the pane there.
-  jump(place) {
-    run("space.select", { id: place.space });
-    run("tab.select", { id: place.tab });
-    run("pane.focus", { pane: place.panes?.[0] ?? place.pane });
-  }
-  placeLabel(p) { return p.spaceName + (p.tabName && p.tabName !== p.spaceName && !/^\d+$/.test(p.tabName) ? " · " + p.tabName : ""); }
-  statusColor(status, t) { return { blocked: t.blocked, done: t.done, working: t.working }[status] ?? t.dim; }
   // A robot where the pull request's branch is open in a terminal, tinted by its agent's state (a count when in more
   // than one place); hover names the places, a click goes to the best one. Only there when it's open somewhere.
   placeChip(id, item, t, size = 13) {
@@ -731,14 +561,6 @@ export default class GitHub extends View {
       .on_click((_e, cx) => { cx.stop_propagation(); this.jump(p); })
       .child(svg(ICON("robot")).size(size))
       .when(all.length > 1, el => el.child(div().text_size(9.5).child(String(all.length))));
-  }
-
-  // A pull request with a local clone open in some terminal can be reviewed in the Changes dialog, as pr-picker does.
-  canReview(item) { return item?.kind === "pr" && this.checkouts.has(item.repo); }
-  review(item) {
-    if (!this.canReview(item)) return;
-    const c = this.checkouts.get(item.repo);
-    openOverlay({ mod: "changes-panel", kind: "dialog", modal: true, width: 0.94, height: 0.92, props: { repo: c.root, machine: c.on, pr: item.number } });
   }
 
   onKey(e, cx) {
@@ -1554,3 +1376,5 @@ export default class GitHub extends View {
         .child(v_flex().flex_1().min_w(0).h_full().min_h(0).child(body)));
   }
 }
+
+Object.assign(GitHub.prototype, storeMethods, avatarMethods, localMethods);
