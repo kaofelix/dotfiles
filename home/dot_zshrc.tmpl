@@ -14,7 +14,9 @@ COMPLETION_WAITING_DOTS="true"
 DISABLE_AUTO_TITLE="true"
 export FZF_DEFAULT_OPTS='--layout=reverse'
 
-ZGEN_RESET_ON_CHANGE=("$HOME/.zshrc")
+# Skip compaudit's per-start permission scan.
+ZSH_DISABLE_COMPFIX=true
+# No ZGEN_RESET_ON_CHANGE: after changing the plugin list, run `zgenom reset`.
 
 source "${HOME}/.zgenom/zgenom.zsh"
 zgenom autoupdate
@@ -33,7 +35,6 @@ if ! zgenom saved; then
     zgenom ohmyzsh plugins/fzf
     zgenom ohmyzsh plugins/gh
     zgenom ohmyzsh --completion plugins/golang
-    zgenom ohmyzsh plugins/wd
     zgenom ohmyzsh plugins/z
     [[ "$(uname -s)" = Darwin ]] && zgenom ohmyzsh plugins/macos
 
@@ -59,7 +60,16 @@ if ! zgenom saved; then
     # executed every 7 days.
 fi
 
-eval "$(starship init zsh)"
+# Cache the output of slow init commands; regenerate when the binary changes.
+_cached_init() {
+    local name=$1 bin=${commands[$2]}; shift
+    local file="${XDG_CACHE_HOME:-$HOME/.cache}/zsh/$name.zsh"
+    if [[ ! -s $file || $bin -nt $file ]]; then
+        mkdir -p "${file:h}" && "$@" >| "$file" 2>/dev/null
+    fi
+    source "$file"
+}
+_cached_init starship starship init zsh --print-full-init
 setopt promptsubst
 
 autoload -U edit-command-line
@@ -158,7 +168,7 @@ if command -v carapace >/dev/null 2>&1; then
     zstyle ':completion:*' format $'\e[2;37mCompleting %d\e[m'
     typeset -A _carapace_saved_native
     _carapace_saved_native=(${(kv)_comps})
-    source <(carapace _carapace)
+    _cached_init carapace carapace _carapace
     _comps+=(${(kv)_carapace_saved_native})
     unset _carapace_saved_native
 fi
