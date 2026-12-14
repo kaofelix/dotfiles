@@ -5,10 +5,16 @@
  * available to the bash tool by prepending the venv's bin directory to PATH.
  * This keeps agents from relying on system Python packages while preserving
  * their natural habit of running `python3 ...`.
+ *
+ * It does not override the bash tool: it prefixes each bash command in a
+ * `tool_call` handler, so it composes with extensions that do own bash. When
+ * another extension owns bash (e.g. pi-openshell running tools in a sandbox),
+ * the host virtualenv does not apply there, so this extension stands down:
+ * no PATH prefix, no system-prompt note, and no `!` command handling.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createBashTool, createLocalBashOperations } from "@earendil-works/pi-coding-agent";
+import { createLocalBashOperations, isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { access, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
@@ -159,6 +165,24 @@ function withPythonEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   };
 }
 
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/** Shell lines that activate the agent virtualenv, prepended to bash tool commands. */
+export function pythonEnvPrefix(): string {
+  return `export VIRTUAL_ENV=${shellQuote(ENV_DIR)} PI_AGENT_PYTHON_ENV=${shellQuote(ENV_DIR)} PATH=${shellQuote(ENV_BIN)}:"$PATH"\n`;
+}
+
+/**
+ * True when bash runs on this host: no extension overrides it (built-in owner),
+ * or bash is not registered at all.
+ */
+export function bashIsLocal(pi: Pick<ExtensionAPI, "getAllTools">): boolean {
+  const bash = pi.getAllTools().find((tool) => tool.name === "bash");
+  return !bash || bash.sourceInfo.source === "builtin";
+}
+
 function prettyPath(path: string): string {
   const home = homedir();
   if (path === home) return "~";
@@ -174,6 +198,10 @@ function pythonEnvStatus(theme: { fg: (name: string, text: string) => string }):
   ].join(" ");
 }
 
+function pythonEnvRemoteStatus(theme: { fg: (name: string, text: string) => string }): string {
+  return [theme.fg("dim", "🐍 py"), theme.fg("muted", "off (bash not local)")].join(" ");
+}
+
 function pythonEnvErrorStatus(theme: { fg: (name: string, text: string) => string }): string {
   return [theme.fg("warning", "🐍 py"), theme.fg("error", "error")].join(" ");
 }
@@ -187,38 +215,31 @@ export default async function (pi: ExtensionAPI) {
     bootstrapError = error instanceof Error ? error : new Error(String(error));
   }
 
-  const bashTool = createBashTool(process.cwd(), {
-    spawnHook: ({ command, cwd, env }) => ({
-      command,
-      cwd,
-      env: bootstrapError ? env : withPythonEnv(env),
-    }),
-  });
-
-  pi.registerTool({
-    ...bashTool,
-    promptGuidelines: [
-      ...((bashTool as { promptGuidelines?: string[] }).promptGuidelines ?? []),
-      bootstrapError
-        ? `The agent Python virtualenv failed to bootstrap: ${bootstrapError.message}. Do not assume Python packages are installed. Dependency config: ${CONFIG_PATH}.`
-        : `For Python work, use python or python3 from the agent virtualenv at ${ENV_DIR}; it has these dependencies installed from ${CONFIG_PATH}: ${pythonDeps.join(", ")}. If a package is missing, add it to that JSON array and run /python-env-refresh.`,
-    ],
-    execute: async (id, params, signal, onUpdate) => bashTool.execute(id, params, signal, onUpdate),
+  pi.on("tool_call", (event) => {
+    if (bootstrapError || !isToolCallEventType("bash", event) || !bashIsLocal(pi)) return;
+    event.input.command = pythonEnvPrefix() + event.input.command;
   });
 
   const localBash = createLocalBashOperations();
-  pi.on("user_bash", () => ({
-    operations: {
-      exec(command, cwd, options) {
-        return localBash.exec(command, cwd, {
-          ...options,
-          env: bootstrapError ? options.env : withPythonEnv(options.env ?? process.env),
-        });
+  pi.on("user_bash", () => {
+    if (bootstrapError || !bashIsLocal(pi)) return undefined;
+    return {
+      operations: {
+        exec(command, cwd, options) {
+          return localBash.exec(command, cwd, {
+            ...options,
+            env: withPythonEnv(options.env ?? process.env),
+          });
+        },
       },
-    },
-  }));
+    };
+  });
 
   pi.on("session_start", async (_event, ctx) => {
+    if (!bashIsLocal(pi)) {
+      ctx.ui.setStatus("python-env", pythonEnvRemoteStatus(ctx.ui.theme));
+      return;
+    }
     if (bootstrapError) {
       ctx.ui.setStatus("python-env", pythonEnvErrorStatus(ctx.ui.theme));
       ctx.ui.notify(`Python env bootstrap failed: ${bootstrapError.message}`, "warning");
@@ -228,6 +249,7 @@ export default async function (pi: ExtensionAPI) {
   });
 
   pi.on("before_agent_start", async (event) => {
+    if (!bashIsLocal(pi)) return undefined;
     const note = bootstrapError
       ? `\n\nAgent Python virtualenv bootstrap failed: ${bootstrapError.message}\nDo not assume openpyxl, pandas, or other Python packages are installed in system Python. Dependency config: ${CONFIG_PATH}.`
       : `\n\nAgent Python is bootstrapped with uv at ${ENV_DIR}. The bash environment has ${ENV_BIN} first on PATH, so both \`python\` and \`python3\` use this virtualenv. Installed dependencies are loaded from ${CONFIG_PATH}: ${pythonDeps.join(", ")}. If a Python package is missing, add its package name to that JSON array and run \`/python-env-refresh\` before retrying.`;
