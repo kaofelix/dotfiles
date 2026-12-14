@@ -71,7 +71,8 @@
     "cmd-alt-g": "tabs-flat.pr",
     "cmd-shift-b": "tabs-flat.beads",
     "cmd-shift-k": "tabs-flat.kube",
-    "cmd-shift-h": "tabs-flat.github"
+    "cmd-shift-h": "tabs-flat.github",
+    "cmd-shift-r": "tabs-flat.refs"
   },
   "terminal": {
     "cmd-c": "terminal.copy",
