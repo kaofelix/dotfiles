@@ -46,29 +46,14 @@
                   "width": 1,
                   "color": "border"
                 },
-                "corners": {
-                  "radii": [
-                    11,
-                    11,
-                    11,
-                    11
-                  ],
-                  "outside": "chrome"
-                }
+                "corners": null,
+                "radius": 0
               }
             }
           },
           "panel": {
             "background": "background",
-            "corners": {
-              "radii": [
-                11,
-                11,
-                11,
-                11
-              ],
-              "outside": "chrome"
-            },
+            "corners": null,
             "padding": 0
           }
         },
@@ -88,29 +73,14 @@
                   "width": 1,
                   "color": "border"
                 },
-                "corners": {
-                  "radii": [
-                    11,
-                    11,
-                    11,
-                    11
-                  ],
-                  "outside": "chrome"
-                }
+                "corners": null,
+                "radius": 0
               }
             }
           },
           "panel": {
             "background": "background",
-            "corners": {
-              "radii": [
-                11,
-                11,
-                11,
-                11
-              ],
-              "outside": "chrome"
-            },
+            "corners": null,
             "padding": 0
           }
         },
@@ -130,29 +100,14 @@
                   "width": 1,
                   "color": "border"
                 },
-                "corners": {
-                  "radii": [
-                    11,
-                    11,
-                    11,
-                    11
-                  ],
-                  "outside": "chrome"
-                }
+                "corners": null,
+                "radius": 0
               }
             }
           },
           "panel": {
             "background": "background",
-            "corners": {
-              "radii": [
-                11,
-                11,
-                11,
-                11
-              ],
-              "outside": "chrome"
-            },
+            "corners": null,
             "padding": 0
           }
         }
@@ -324,15 +279,7 @@
               "id": "sheet",
               "type": "row",
               "background": "background",
-              "corners": {
-                "radii": [
-                  11,
-                  11,
-                  11,
-                  11
-                ],
-                "outside": "chrome"
-              },
+              "corners": null,
               "children": [
                 {
                   "id": "main",
@@ -360,7 +307,8 @@
                         },
                         "program_background": true,
                         "height": 32
-                      }
+                      },
+                      "radius": 0
                     }
                   }
                 },
