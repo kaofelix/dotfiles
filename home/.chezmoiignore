@@ -4,4 +4,5 @@
 **/.DS_Store
 {{ if ne .chezmoi.os "darwin" -}}
 Library/KeyBindings
+Library/Application Support
 {{ end -}}
