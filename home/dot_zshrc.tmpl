@@ -60,6 +60,10 @@ if ! zgenom saved; then
     # executed every 7 days.
 fi
 
+# Load direnv eagerly so non-prompt shells (e.g. `zsh -lic <cmd>`) still get
+# .envrc variables before precmd ever fires.
+(( $+functions[_direnv_hook] )) && _direnv_hook
+
 # Cache the output of slow init commands; regenerate when the binary changes.
 _cached_init() {
     local name=$1 bin=${commands[$2]}; shift

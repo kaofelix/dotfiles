@@ -74,6 +74,14 @@ assert_not_contains '/home/linuxbrew/.linuxbrew/bin/brew shellenv' "$mac/.zshrc"
 grep -Fq 'path=("$HOME/.local/bin" $path)' "$mac/.zshrc"
 # shellcheck disable=SC2016
 grep -Fq 'path=("$HOME/.local/bin" $path)' "$linux/.zshrc"
+grep -Fq '/opt/homebrew/bin/brew shellenv zsh' "$mac/.zprofile"
+assert_not_contains '/opt/homebrew/bin/brew shellenv zsh' "$linux/.zprofile"
+grep -Fq '/home/linuxbrew/.linuxbrew/bin/brew shellenv zsh' "$linux/.zprofile"
+assert_not_contains '/home/linuxbrew/.linuxbrew/bin/brew shellenv zsh' "$mac/.zprofile"
+# shellcheck disable=SC2016
+grep -Fq 'path=("$HOME/.local/share/mise/shims" "$HOME/.local/bin" $path)' "$mac/.zprofile"
+# shellcheck disable=SC2016
+grep -Fq 'path=("$HOME/.local/share/mise/shims" "$HOME/.local/bin" $path)' "$linux/.zprofile"
 grep -Fq '"dash"' "$mac/.pi/agent/mcp.json"
 assert_not_contains '"dash"' "$linux/.pi/agent/mcp.json"
 python3 -m json.tool "$mac/.pi/agent/mcp.json" >/dev/null

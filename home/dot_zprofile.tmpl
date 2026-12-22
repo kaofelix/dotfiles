@@ -1,0 +1,16 @@
+{{- if eq .chezmoi.os "darwin" }}
+# The following lines were added by Docker Desktop to add commands to your PATH.
+export PATH="$PATH:$HOME/.docker/bin"
+# End of Docker Desktop section.
+
+if [[ -x /opt/homebrew/bin/brew ]]; then
+    eval "$(/opt/homebrew/bin/brew shellenv zsh)"
+fi
+{{- else if eq .chezmoi.os "linux" }}
+if [[ -x /home/linuxbrew/.linuxbrew/bin/brew ]]; then
+    eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv zsh)"
+fi
+{{- end }}
+
+typeset -U path PATH
+path=("$HOME/.local/share/mise/shims" "$HOME/.local/bin" $path)
