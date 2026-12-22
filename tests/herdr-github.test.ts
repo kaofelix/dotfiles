@@ -76,6 +76,17 @@ describe("github model", () => {
     expect(deserialize(JSON.parse(JSON.stringify(serialize(res))), plan("o/r", "open"))).toBe(null);
   });
 
+  test("an issue lists the pull requests that would close it, open ones first, as GitHub's Development box does", () => {
+    const ref = (id, number, state, extra = {}) => ({ id, number, title: "Fix " + number, url: "https://github.com/o/a/pull/" + number, state, isDraft: false,
+      author: { login: "dev" + number }, repository: { nameWithOwner: "o/a" }, ...extra });
+    const n = normalize(issue("I", "o/a", 1, { closedByPullRequestsReferences: { nodes: [ref("P1", 10, "CLOSED"), ref("P2", 11, "MERGED"), ref("P3", 12, "OPEN", { isDraft: true }), null] } }));
+    expect(n.prs.map(p => [p.number, p.state, p.author])).toEqual([[12, "draft", "dev12"], [11, "merged", "dev11"], [10, "closed", "dev10"]]);
+    expect(n.prs[0]).toMatchObject({ id: "P3", kind: "pr", repo: "o/a", url: "https://github.com/o/a/pull/12" });
+    expect(normalize(issue("J", "o/a", 2)).prs).toEqual([]);
+    expect(sectionQuery()).toContain("closedByPullRequestsReferences");
+  });
+
+
   test("normalizes state, CI, review and conflicts", () => {
     const n = normalize(pr("X", "o/a", 1, { isDraft: true, reviewDecision: "CHANGES_REQUESTED", mergeable: "CONFLICTING", commits: { nodes: [{ commit: { statusCheckRollup: { state: "FAILURE" } } }] } }));
     expect(n).toMatchObject({ kind: "pr", state: "draft", ci: "fail", review: "changes", conflicts: true });

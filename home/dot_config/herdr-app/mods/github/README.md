@@ -24,6 +24,8 @@ A read-only dashboard of your pull requests and issues across repositories, or o
   not listed opens that repository. `cmd-p` there pins the highlighted one. `esc` goes back to the previous scope.
 - **Lists:** PRs / Issues (`tab`, `1`, `2`) and Open / Closed / All (`s`). Each section loads its 25 most recently updated items; **Load more** at its end (or `enter` on it) fetches the next 25, and `of N ↗` opens the full GitHub search. A count with `+` has more to load.
   Rows show state, number, title, labels, repository, conflicts, review decision, CI (green, red, yellow), comments, author and last update.
+  An issue with pull requests that would close it (GitHub's Development box) gets a chip with the first one's state icon and its author's avatar (open ones first, `+n` for more; hover lists them);
+  clicking it opens that pull request in details.
 - **Rows** are one line by default, with optional columns dropping as the list narrows. **Cards** (`v`, or the header's two-box button; kept) are
   an alternative to try: each item is two lines beside a gutter holding its state icon and, under it, a robot when its branch is open in Herdr.
   The first line has its number and title, then the repository, age and author's avatar (or owners), the avatar last. The second has the

@@ -980,6 +980,7 @@ export default class GitHub extends View {
         .on_click((_e, cx) => { cx.stop_propagation(); this.toggleFilter(filterToken("repo", i.repo), cx); }).child(repoName)))
       .when(i.conflicts && !isClosed(i), el => el.child(div().id("gh-cf-" + row.key).flex_none().tooltip("Merge conflicts").child(svg(ICON("conflict")).size(12).text_color(t.blocked))))
       .when(Boolean(rv) && !isClosed(i), el => el.child(this.filterChip("gh-rv-" + row.key, rv[0], rv[1], filterToken("review", i.review), t)))
+      .when(i.kind === "issue" && i.prs?.length > 0, el => el.child(this.prChip("gh-ip-" + row.key, i, t)))
       .when(i.kind === "pr" && !isClosed(i), el => { const c = this.placeChip("gh-place-" + row.key, i, t); return c ? el.child(c) : el; })
       .when(i.kind === "pr", el => el.child(this.ciDot("gh-ci-" + row.key, i, t)))
       .when(cols.comments, el => el.child(h_flex().flex_none().w(30).gap(3).items_center().justify_end().text_size(11).text_color(t.dim)
@@ -1006,7 +1007,7 @@ export default class GitHub extends View {
     // Line 2 leaves the labels what its status icons don't take.
     const indent = 10 + row.depth * 16, inner = cols.width - indent - 10 - 12 - 26;
     const left = (typeChip ? 56 : 0) + (i.borrowed ? 26 : 0);
-    const right = (rv && !closed ? 78 : 0) + (i.conflicts && !closed ? 18 : 0) + (i.kind === "pr" ? 14 : 0) + (i.comments ? 34 : 0) + (i.subs ? 38 : 0);
+    const right = (rv && !closed ? 78 : 0) + (i.prs?.length ? 44 : 0) + (i.conflicts && !closed ? 18 : 0) + (i.kind === "pr" ? 14 : 0) + (i.comments ? 34 : 0) + (i.subs ? 38 : 0);
     const lay = cardLayout(i.labels, { width: inner, used: left + right + 16, milestone });
     const chips = [
       ...(milestone ? [this.filterChip("gh-ms-" + row.key, "◆ " + milestone, t.muted, filterToken("milestone", i.milestone.title), t)] : []),
@@ -1049,6 +1050,7 @@ export default class GitHub extends View {
             .border_color(t.border).text_color(t.dim).text_size(10.5).tooltip(hiddenNames.join(" · ")).child("+" + lay.hidden)))
           .child(div().flex_1().min_w(4))
           .when(Boolean(rv) && !closed, el => el.child(this.filterChip("gh-rv-" + row.key, rv[0], rv[1], filterToken("review", i.review), t)))
+          .when(i.kind === "issue" && i.prs?.length > 0, el => el.child(this.prChip("gh-ip-" + row.key, i, t)))
           .when(i.conflicts && !closed, el => el.child(div().id("gh-cf-" + row.key).flex_none().tooltip("Merge conflicts").child(svg(ICON("conflict")).size(12).text_color(t.blocked))))
           .when(Boolean(i.subs), el => el.child(div().flex_none().text_size(11).text_color(t.dim).tooltip("Sub-issues done").child(i.subs.completed + "/" + i.subs.total)))
           .when(i.comments > 0, el => el.child(h_flex().flex_none().gap(3).items_center().text_size(11).text_color(t.dim).tooltip("Comments").child(svg(ICON("comment")).size(10)).child(String(i.comments))))
@@ -1124,6 +1126,31 @@ export default class GitHub extends View {
           .child(svg(ICON(open ? "chevron-down" : "chevron-right")).size(11).flex_none().text_color(t.dim))
           .child(div().flex_1().min_w(0).child(b.summary)))
         .when(open, el => el.child(v_flex().pl(16).gap(6).border_l(1).border_color(t.border).children(this.mdBlocks(key, b.blocks, t))));
+    });
+  }
+
+  // An issue's pull request (the first that would close it, open ones first): its state and who opened it; a click opens
+  // it in details. "+n" when there are more; hover names them all.
+  prChip(id, issue, t) {
+    const [pr, ...rest] = issue.prs;
+    const tip = issue.prs.map(p => (p.repo !== issue.repo ? p.repo : "") + "#" + p.number + " " + p.title + " (" + p.state + ", by " + p.author + ")").join("\n");
+    return h_flex().id(id).flex_none().h(18).pl(4).pr(2).gap(3).items_center().rounded(9).border_1().border_color(t.border).cursor_pointer()
+      .hover(s => s.bg(t.hover)).tooltip(tip)
+      .on_click((_e, cx) => { cx.stop_propagation(); this.openPr(pr, cx); })
+      .child(this.stateIcon(pr, t, 12))
+      .child(this.avatar(id + "-au", pr.author, t, 14, tip))
+      .when(rest.length > 0, el => el.child(div().pr(2).text_size(10).text_color(t.dim).child("+" + rest.length)));
+  }
+  // A pull request in details by id: as listed if it is, else fetched by id first.
+  openPr(pr, cx) {
+    const local = this.findItem(pr.id);
+    if (local) { this.detailId = local.id; this.fetchDetail(local, cx); cx.notify(); return; }
+    cx.spawn(async (cx) => {
+      try {
+        const item = nodesOf((await graphql(nodesQuery([pr.id]), {}, this.opts())).data)[0];
+        if (!item) return cx.open_url(pr.url);
+        this.shown = item; this.detailId = item.id; this.fetchDetail(item, cx); cx.notify();
+      } catch (e) { console.warn("github: open pr: " + (e?.message ?? e)); cx.open_url(pr.url); }
     });
   }
 

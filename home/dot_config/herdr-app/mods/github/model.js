@@ -44,7 +44,8 @@ fragment PR on PullRequest { __typename id number title url state isDraft create
   commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } } }
 fragment IS on Issue { __typename id number title url state stateReason createdAt updatedAt closedAt
   author { login } repository { nameWithOwner isPrivate } comments { totalCount } milestone { number title }
-  labels(first: 8) { nodes { name color } } assignees(first: 5) { nodes { login } } }`;
+  labels(first: 8) { nodes { name color } } assignees(first: 5) { nodes { login } }
+  closedByPullRequestsReferences(first: 5, includeClosedPrs: true) { nodes { id number title url state isDraft author { login } repository { nameWithOwner } } } }`;
 
 export function sectionQuery() {
   return FRAGMENTS + "\nquery($q: String!, $first: Int!, $after: String) {\n  viewer { login }\n"
@@ -205,7 +206,16 @@ export function normalize(n) {
     type: n.issueType?.name ?? null, parent: n.parent ? { id: n.parent.id, number: n.parent.number, title: n.parent.title ?? "", url: n.parent.url ?? null } : null,
     subs: n.subIssuesSummary?.total ? { total: n.subIssuesSummary.total, completed: n.subIssuesSummary.completed ?? 0 } : null,
     createdAt: n.createdAt, updatedAt: n.updatedAt, closedAt: n.mergedAt ?? n.closedAt ?? null,
+    prs: pr ? [] : linkedPrs(n.closedByPullRequestsReferences?.nodes),
   };
+}
+
+// An issue's pull requests that would close it (GitHub's Development box): open and draft first, then merged, then closed.
+const PR_ORDER = { open: 0, draft: 0, merged: 1, closed: 2 };
+function linkedPrs(nodes) {
+  return (nodes ?? []).filter(x => x?.id).map(x => ({ id: x.id, kind: "pr", number: x.number, title: x.title ?? "", url: x.url,
+    repo: x.repository?.nameWithOwner ?? "", author: x.author?.login ?? "ghost", state: stateOf({ ...x, __typename: "PullRequest" }) }))
+    .sort((a, b) => PR_ORDER[a.state] - PR_ORDER[b.state]);
 }
 
 // A scope and state's results: items by id, and per kind its sections in order, each with the ids it fetched so far
