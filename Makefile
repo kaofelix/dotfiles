@@ -55,6 +55,7 @@ _apply: _host
 _finish: _host
 	$(MAKE) _deps NPM='$(BREW_ENV) mise exec -- npm'
 	$(BREW_ENV) mise exec -- misecompsync
+	$(BREW_ENV) sh -c 'if command -v hex >/dev/null 2>&1 && [ -f "$$1" ]; then hex settings apply "$$1"; fi' _ "$(HOME)/.config/hex/settings.json"
 	$(CHEZMOI) verify
 
 # Checkout-local dependencies only; shared by provisioning and tests.

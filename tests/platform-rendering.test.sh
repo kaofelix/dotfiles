@@ -57,9 +57,6 @@ assert_not_contains() {
 
 [[ -f "$mac/Library/KeyBindings/DefaultKeyBinding.dict" ]]
 [[ ! -e "$linux/Library/KeyBindings/DefaultKeyBinding.dict" ]]
-[[ -f "$mac/Library/Application Support/hex/settings.json" ]]
-[[ ! -e "$linux/Library/Application Support/hex/settings.json" ]]
-python3 -m json.tool "$mac/Library/Application Support/hex/settings.json" >/dev/null
 grep -Fq '/Applications/1Password.app/Contents/MacOS/op-ssh-sign' "$mac/.gitconfig"
 assert_not_contains '/Applications/1Password.app/Contents/MacOS/op-ssh-sign' "$linux/.gitconfig"
 grep -Fq 'gpgsign = true' "$mac/.gitconfig"
@@ -93,6 +90,8 @@ python3 -m json.tool "$linux/.pi/agent/mcp.json" >/dev/null
 # Local software is loaded from the checkout rather than copied into HOME.
 for target_home in "$mac" "$linux"; do
     python3 -m json.tool "$target_home/.pi/agent/settings.json" >/dev/null
+    [[ -f "$target_home/.config/hex/settings.json" ]]
+    python3 -m json.tool "$target_home/.config/hex/settings.json" >/dev/null
     grep -Fq "$repo_root/packages/pi-footer" "$target_home/.pi/agent/settings.json"
     grep -Fq "$repo_root/packages/pi-tavily" "$target_home/.pi/agent/settings.json"
     grep -Fq "$repo_root/packages/pifind/cli.js" "$target_home/.local/bin/pifind"

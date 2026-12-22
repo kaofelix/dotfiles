@@ -192,6 +192,21 @@ class WorkflowTest(WorkflowFixture):
         self.log.unlink()
         self.assert_ok(self.run_make("sync"))
 
+    def test_sync_applies_hex_settings_when_hex_and_config_are_present(self):
+        hex_bin = self.bin / 'hex'
+        hex_bin.write_text((self.bin / 'gh').read_text())
+        hex_bin.chmod(0o755)
+        hex_cfg = self.home / '.config/hex/settings.json'
+        hex_cfg.parent.mkdir(parents=True)
+        hex_cfg.write_text('{"show_dock_icon": false}\n')
+        self.assert_ok(self.run_make('sync'))
+        self.assertEqual(self.commands()[-2:], [
+            ('hex', ['settings', 'apply', str(hex_cfg)]),
+            self.chezmoi_command('verify'),
+        ])
+        hex_event = [e for e in self.events() if e[0] == 'hex'][-1]
+        self.assertEqual(hex_event[2], '1')
+
 
 class RefreshTest(WorkflowFixture):
     def setUp(self):
