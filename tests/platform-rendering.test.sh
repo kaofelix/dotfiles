@@ -57,6 +57,9 @@ assert_not_contains() {
 
 [[ -f "$mac/Library/KeyBindings/DefaultKeyBinding.dict" ]]
 [[ ! -e "$linux/Library/KeyBindings/DefaultKeyBinding.dict" ]]
+[[ -f "$mac/Library/Application Support/hex/settings.json" ]]
+[[ ! -e "$linux/Library/Application Support/hex/settings.json" ]]
+python3 -m json.tool "$mac/Library/Application Support/hex/settings.json" >/dev/null
 grep -Fq '/Applications/1Password.app/Contents/MacOS/op-ssh-sign' "$mac/.gitconfig"
 assert_not_contains '/Applications/1Password.app/Contents/MacOS/op-ssh-sign' "$linux/.gitconfig"
 grep -Fq 'gpgsign = true' "$mac/.gitconfig"
@@ -109,6 +112,8 @@ for target_home in "$mac" "$linux"; do
     [[ -L "$target_home/.claude/skills/hc-jobs" ]]
     [[ -x "$target_home/.local/bin/refresh_dotfiles" ]]
     "$target_home/.local/bin/refresh_dotfiles" --help | grep -Fq -- '--sync'
+    [[ -x "$target_home/.local/bin/pr-watch" ]]
+    "$target_home/.local/bin/pr-watch" --help | grep -Fq -- '--stall-timeout'
 done
 
 # The wrapper must adopt Homebrew's shell environment before running a command.

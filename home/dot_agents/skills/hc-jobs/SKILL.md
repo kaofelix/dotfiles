@@ -39,6 +39,29 @@ hc run --bg --name typecheck --cwd /path/to/repo npm run typecheck
 
 Let both run while you continue working or yield the turn; `hc` will notify you as each exits.
 
+### Watching GitHub PRs, CI runs, and other remote/external jobs
+
+Because `hc` wakes you on **process exit**, every background watcher needs an explicit **exit contract** (target scope + fail-fast + bounded deadline). Do **not** start raw `gh run watch` or `gh pr checks --watch` in `hc run --bg`: they have no upper-bound timeout, no queue-stall detection, and `gh run watch` lacks fail-fast, so unrelated queued runners can hold you silent long after the jobs you care about have already failed or passed.
+
+Use `pr-watch` (installed on `PATH`) for GitHub PR checks and Actions workflow runs:
+
+```sh
+# Watch a PR's checks (fail-fast on by default, 20m hard timeout, 10m stall check-in)
+hc run --bg --name pr-15440 pr-watch 15440 -R owner/repo
+
+# Watch only specific target jobs (ignores unrelated runner queues)
+hc run --bg --name express-e2e pr-watch 15440 -R owner/repo \
+  --match 'dgx-(spark|station)-express' --min-matches 2
+
+# Watch a specific workflow run with custom bounds
+hc run --bg --name hw-run pr-watch --run 50278070751 -R owner/repo \
+  --timeout 30m --stall-timeout 10m
+```
+
+`pr-watch` exit codes: `0` all watched checks passed, `1` fail-fast or failure, `2` persistent `gh`/usage error, `3` no matching checks appeared within `--appear-timeout`, `124` hard `--timeout` check-in, `125` `--stall-timeout` check-in (no state progress—usually queued/stuck runners). On `124`/`125`, read the printed pending list (`hc read <name> --lines 60`) and decide whether to act, report to the user, or start another bounded watch.
+
+For any other external wait or poll loop (deployments, cloud jobs, custom scripts), always bound it with an explicit deadline (e.g., `timeout 15m ...`) or max-iteration count so it is guaranteed to exit and check in rather than hanging silently.
+
 ### Persistent servers and watchers
 
 When starting a dev server, watcher, or tunnel meant to stay up across turns—or after the agent session closes—pass `--outlive-parent`:

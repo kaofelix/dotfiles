@@ -1,0 +1,874 @@
+#!/usr/bin/env python3
+"""Watch GitHub PR checks or a workflow run with an explicit, bounded exit contract.
+
+Designed for background execution (`hc run --bg`) so parent agents wake up promptly
+on failure, target completion, runner-queue stall, or hard check-in deadline instead
+of hanging indefinitely on unrelated queued jobs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Callable, Iterable, Sequence
+
+EXIT_PASS = 0
+EXIT_FAIL = 1
+EXIT_ERROR = 2
+EXIT_NO_CHECKS = 3
+EXIT_TIMEOUT = 124
+EXIT_STALLED = 125
+
+_DURATION_PART_RE = re.compile(r"(\d+)([hms])")
+
+
+class PollError(RuntimeError):
+    """Raised when querying GitHub via `gh` fails."""
+
+
+@dataclass(frozen=True)
+class Check:
+    name: str
+    bucket: str  # "pass" | "fail" | "pending" | "skipping" | "cancel"
+    state: str
+    workflow: str = ""
+    link: str = ""
+    started_at: str = ""
+    completed_at: str = ""
+
+
+@dataclass(frozen=True)
+class PollSnapshot:
+    checks: list[Check]
+    run_status: str = ""
+    run_conclusion: str = ""
+    run_url: str = ""
+
+
+@dataclass(frozen=True)
+class WatchConfig:
+    target_label: str
+    is_run_mode: bool = False
+    match_patterns: list[str] = field(default_factory=list)
+    exclude_patterns: list[str] = field(default_factory=list)
+    case_sensitive: bool = False
+    min_matches: int = 1
+    fail_fast: bool = True
+    timeout: float = 1200.0
+    stall_timeout: float = 600.0
+    appear_timeout: float = 90.0
+    interval: float = 20.0
+    max_errors: int = 5
+    quiet: bool = False
+
+
+@dataclass(frozen=True)
+class WatchResult:
+    outcome: str
+    exit_code: int
+    target_label: str
+    elapsed_seconds: float
+    stalled_seconds: float
+    total_unfiltered: int
+    watched: list[Check]
+    passed: list[Check]
+    failed: list[Check]
+    pending: list[Check]
+    skipped: list[Check]
+    message: str = ""
+
+
+def parse_duration(raw: str) -> float:
+    """Parse duration like '0', '30', '45s', '15m', '1h30m' into seconds."""
+    text = raw.strip().lower()
+    if not text:
+        raise ValueError("duration cannot be empty")
+    if text.isdigit():
+        return float(int(text))
+    pos = 0
+    total = 0.0
+    unit_seconds = {"h": 3600.0, "m": 60.0, "s": 1.0}
+    for match in _DURATION_PART_RE.finditer(text):
+        if match.start() != pos:
+            raise ValueError(f"invalid duration: {raw!r}")
+        total += int(match.group(1)) * unit_seconds[match.group(2)]
+        pos = match.end()
+    if pos != len(text) or pos == 0:
+        raise ValueError(f"invalid duration: {raw!r}")
+    return total
+
+
+def format_duration(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h{minutes}m{secs}s"
+    if minutes:
+        return f"{minutes}m{secs}s"
+    return f"{secs}s"
+
+
+def _fallback_bucket_from_state(state: str) -> str:
+    upper = state.upper()
+    if upper in {"SUCCESS", "NEUTRAL", "PASS"}:
+        return "pass"
+    if upper in {"SKIPPED", "SKIPPING"}:
+        return "skipping"
+    if upper in {"CANCELLED", "CANCELED", "CANCEL"}:
+        return "cancel"
+    if upper in {
+        "FAILURE",
+        "ERROR",
+        "TIMED_OUT",
+        "ACTION_REQUIRED",
+        "STARTUP_FAILURE",
+        "STALE",
+        "FAIL",
+    }:
+        return "fail"
+    return "pending"
+
+
+def normalize_pr_checks(items: Sequence[dict]) -> list[Check]:
+    checks: list[Check] = []
+    for item in items:
+        state = str(item.get("state") or "").upper()
+        bucket = str(item.get("bucket") or "").lower()
+        if bucket not in {"pass", "fail", "pending", "skipping", "cancel"}:
+            bucket = _fallback_bucket_from_state(state)
+        checks.append(
+            Check(
+                name=str(item.get("name") or ""),
+                bucket=bucket,
+                state=state or bucket.upper(),
+                workflow=str(item.get("workflow") or ""),
+                link=str(item.get("link") or ""),
+                started_at=str(item.get("startedAt") or ""),
+                completed_at=str(item.get("completedAt") or ""),
+            )
+        )
+    return checks
+
+
+def normalize_run_snapshot(run_data: dict) -> PollSnapshot:
+    workflow_name = str(run_data.get("workflowName") or run_data.get("name") or "")
+    run_status = str(run_data.get("status") or "").lower()
+    run_conclusion = str(run_data.get("conclusion") or "").lower()
+    run_url = str(run_data.get("url") or "")
+    checks: list[Check] = []
+    for job in run_data.get("jobs") or []:
+        status = str(job.get("status") or "").lower()
+        conclusion = str(job.get("conclusion") or "").lower()
+        if status != "completed":
+            bucket = "pending"
+            state = status.upper() or "PENDING"
+        elif conclusion in {"success", "neutral"}:
+            bucket = "pass"
+            state = conclusion.upper()
+        elif conclusion == "skipped":
+            bucket = "skipping"
+            state = "SKIPPED"
+        elif conclusion in {"cancelled", "canceled"}:
+            bucket = "cancel"
+            state = "CANCELLED"
+        else:
+            bucket = "fail"
+            state = conclusion.upper() or "FAILURE"
+        checks.append(
+            Check(
+                name=str(job.get("name") or ""),
+                bucket=bucket,
+                state=state,
+                workflow=workflow_name,
+                link=str(job.get("url") or ""),
+                started_at=str(job.get("startedAt") or ""),
+                completed_at=str(job.get("completedAt") or ""),
+            )
+        )
+    return PollSnapshot(
+        checks=checks,
+        run_status=run_status,
+        run_conclusion=run_conclusion,
+        run_url=run_url,
+    )
+
+
+def filter_checks(
+    checks: Iterable[Check],
+    match_res: Sequence[re.Pattern[str]],
+    exclude_res: Sequence[re.Pattern[str]],
+) -> list[Check]:
+    selected: list[Check] = []
+    for check in checks:
+        if match_res and not any(rx.search(check.name) for rx in match_res):
+            continue
+        if exclude_res and any(rx.search(check.name) for rx in exclude_res):
+            continue
+        selected.append(check)
+    return selected
+
+
+def _partition_checks(
+    checks: Sequence[Check],
+) -> tuple[list[Check], list[Check], list[Check], list[Check]]:
+    passed: list[Check] = []
+    failed: list[Check] = []
+    pending: list[Check] = []
+    skipped: list[Check] = []
+    for check in checks:
+        if check.bucket == "pass":
+            passed.append(check)
+        elif check.bucket in {"fail", "cancel"}:
+            failed.append(check)
+        elif check.bucket == "skipping":
+            skipped.append(check)
+        else:
+            pending.append(check)
+    return passed, failed, pending, skipped
+
+
+def _snapshot_signature(
+    watched: Sequence[Check], run_status: str
+) -> tuple[str, tuple[tuple[str, str, str], ...]]:
+    return (
+        run_status,
+        tuple(sorted((c.name, c.bucket, c.state) for c in watched)),
+    )
+
+
+def _sleep_bounded(
+    interval: float,
+    now: float,
+    start: float,
+    last_progress: float,
+    timeout: float,
+    stall_timeout: float,
+    appear_deadline: float | None,
+    sleeper: Callable[[float], None],
+) -> None:
+    candidates = [interval]
+    if timeout > 0:
+        candidates.append(max(0.0, (start + timeout) - now))
+    if stall_timeout > 0:
+        candidates.append(max(0.0, (last_progress + stall_timeout) - now))
+    if appear_deadline is not None:
+        candidates.append(max(0.0, appear_deadline - now))
+    delay = min(candidates)
+    if delay > 0:
+        sleeper(delay)
+
+
+def watch_loop(
+    poller: Callable[[], PollSnapshot],
+    config: WatchConfig,
+    clock: Callable[[], float] = time.monotonic,
+    sleeper: Callable[[float], None] = time.sleep,
+    log: Callable[[str], None] | None = None,
+) -> WatchResult:
+    flags = 0 if config.case_sensitive else re.IGNORECASE
+    match_res = [re.compile(p, flags) for p in config.match_patterns]
+    exclude_res = [re.compile(p, flags) for p in config.exclude_patterns]
+    has_filter = bool(match_res or exclude_res)
+
+    def emit(line: str) -> None:
+        if config.quiet:
+            return
+        if log is not None:
+            log(line)
+        else:
+            print(line, flush=True)
+
+    start = clock()
+    last_progress = start
+    last_log_time = -1.0
+    last_sig: tuple[str, tuple[tuple[str, str, str], ...]] | None = None
+    consecutive_errors = 0
+    last_snapshot = PollSnapshot(checks=[])
+    last_watched: list[Check] = []
+
+    while True:
+        now = clock()
+        elapsed = now - start
+
+        try:
+            snapshot = poller()
+            consecutive_errors = 0
+        except PollError as exc:
+            consecutive_errors += 1
+            emit(f"[warn] poll error ({consecutive_errors}/{config.max_errors}): {exc}")
+            if consecutive_errors >= config.max_errors:
+                passed, failed, pending, skipped = _partition_checks(last_watched)
+                return WatchResult(
+                    outcome="ERROR",
+                    exit_code=EXIT_ERROR,
+                    target_label=config.target_label,
+                    elapsed_seconds=elapsed,
+                    stalled_seconds=now - last_progress,
+                    total_unfiltered=len(last_snapshot.checks),
+                    watched=last_watched,
+                    passed=passed,
+                    failed=failed,
+                    pending=pending,
+                    skipped=skipped,
+                    message=str(exc),
+                )
+            if config.timeout > 0 and elapsed >= config.timeout:
+                passed, failed, pending, skipped = _partition_checks(last_watched)
+                return WatchResult(
+                    outcome="TIMEOUT",
+                    exit_code=EXIT_TIMEOUT,
+                    target_label=config.target_label,
+                    elapsed_seconds=elapsed,
+                    stalled_seconds=now - last_progress,
+                    total_unfiltered=len(last_snapshot.checks),
+                    watched=last_watched,
+                    passed=passed,
+                    failed=failed,
+                    pending=pending,
+                    skipped=skipped,
+                    message=f"timed out after {format_duration(elapsed)}",
+                )
+            sleeper(config.interval)
+            continue
+
+        last_snapshot = snapshot
+        watched = filter_checks(snapshot.checks, match_res, exclude_res)
+        last_watched = watched
+        passed, failed, pending, skipped = _partition_checks(watched)
+
+        sig = _snapshot_signature(watched, snapshot.run_status)
+        if sig != last_sig:
+            last_sig = sig
+            last_progress = now
+            ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
+            emit(
+                f"[{ts}Z] pass={len(passed)} fail={len(failed)} "
+                f"pending={len(pending)} skipped={len(skipped)} "
+                f"(watched {len(watched)}/{len(snapshot.checks)}, elapsed {format_duration(elapsed)})"
+            )
+            last_log_time = now
+        elif last_log_time >= 0 and (now - last_log_time) >= 60.0:
+            ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
+            emit(
+                f"[{ts}Z] still waiting: pending={len(pending)} "
+                f"(stalled {format_duration(now - last_progress)}, elapsed {format_duration(elapsed)})"
+            )
+            last_log_time = now
+
+        # 1. Fail-fast triggers immediately on any failed/cancelled watched check.
+        if config.fail_fast and failed:
+            return WatchResult(
+                outcome="FAIL",
+                exit_code=EXIT_FAIL,
+                target_label=config.target_label,
+                elapsed_seconds=elapsed,
+                stalled_seconds=now - last_progress,
+                total_unfiltered=len(snapshot.checks),
+                watched=watched,
+                passed=passed,
+                failed=failed,
+                pending=pending,
+                skipped=skipped,
+                message=f"fail-fast triggered by {len(failed)} failed/cancelled check(s)",
+            )
+
+        # 2. Handle run-mode completion when 0 jobs exist (e.g. skipped/cancelled run).
+        if config.is_run_mode and snapshot.run_status == "completed" and not watched:
+            if not has_filter:
+                ok_conclusions = {"success", "neutral", "skipped"}
+                if snapshot.run_conclusion in ok_conclusions:
+                    return WatchResult(
+                        outcome="PASS",
+                        exit_code=EXIT_PASS,
+                        target_label=config.target_label,
+                        elapsed_seconds=elapsed,
+                        stalled_seconds=now - last_progress,
+                        total_unfiltered=len(snapshot.checks),
+                        watched=watched,
+                        passed=passed,
+                        failed=failed,
+                        pending=pending,
+                        skipped=skipped,
+                        message=f"workflow run completed with conclusion={snapshot.run_conclusion}",
+                    )
+                return WatchResult(
+                    outcome="FAIL",
+                    exit_code=EXIT_FAIL,
+                    target_label=config.target_label,
+                    elapsed_seconds=elapsed,
+                    stalled_seconds=now - last_progress,
+                    total_unfiltered=len(snapshot.checks),
+                    watched=watched,
+                    passed=passed,
+                    failed=failed,
+                    pending=pending,
+                    skipped=skipped,
+                    message=f"workflow run completed with conclusion={snapshot.run_conclusion or 'unknown'}",
+                )
+            return WatchResult(
+                outcome="NO_CHECKS",
+                exit_code=EXIT_NO_CHECKS,
+                target_label=config.target_label,
+                elapsed_seconds=elapsed,
+                stalled_seconds=now - last_progress,
+                total_unfiltered=len(snapshot.checks),
+                watched=watched,
+                passed=passed,
+                failed=failed,
+                pending=pending,
+                skipped=skipped,
+                message="workflow run completed but no jobs matched the filter",
+            )
+
+        # 3. Wait for minimum expected checks to appear before declaring completion.
+        min_needed = max(1, config.min_matches)
+        waiting_to_appear = len(watched) < min_needed
+        if waiting_to_appear:
+            if elapsed >= config.appear_timeout:
+                detail = (
+                    f"only {len(watched)}/{min_needed} matching check(s) appeared"
+                    if has_filter
+                    else "no checks appeared"
+                )
+                return WatchResult(
+                    outcome="NO_CHECKS",
+                    exit_code=EXIT_NO_CHECKS,
+                    target_label=config.target_label,
+                    elapsed_seconds=elapsed,
+                    stalled_seconds=now - last_progress,
+                    total_unfiltered=len(snapshot.checks),
+                    watched=watched,
+                    passed=passed,
+                    failed=failed,
+                    pending=pending,
+                    skipped=skipped,
+                    message=f"{detail} within {format_duration(config.appear_timeout)}",
+                )
+        else:
+            # 4. Completion check.
+            run_still_open = (
+                config.is_run_mode
+                and not has_filter
+                and snapshot.run_status != "completed"
+            )
+            if not pending and not run_still_open:
+                if failed:
+                    return WatchResult(
+                        outcome="FAIL",
+                        exit_code=EXIT_FAIL,
+                        target_label=config.target_label,
+                        elapsed_seconds=elapsed,
+                        stalled_seconds=now - last_progress,
+                        total_unfiltered=len(snapshot.checks),
+                        watched=watched,
+                        passed=passed,
+                        failed=failed,
+                        pending=pending,
+                        skipped=skipped,
+                        message=f"{len(failed)} watched check(s) failed",
+                    )
+                return WatchResult(
+                    outcome="PASS",
+                    exit_code=EXIT_PASS,
+                    target_label=config.target_label,
+                    elapsed_seconds=elapsed,
+                    stalled_seconds=now - last_progress,
+                    total_unfiltered=len(snapshot.checks),
+                    watched=watched,
+                    passed=passed,
+                    failed=failed,
+                    pending=pending,
+                    skipped=skipped,
+                    message=f"all {len(watched)} watched check(s) completed without failure",
+                )
+
+        # 5. Hard deadline check.
+        if config.timeout > 0 and elapsed >= config.timeout:
+            return WatchResult(
+                outcome="TIMEOUT",
+                exit_code=EXIT_TIMEOUT,
+                target_label=config.target_label,
+                elapsed_seconds=elapsed,
+                stalled_seconds=now - last_progress,
+                total_unfiltered=len(snapshot.checks),
+                watched=watched,
+                passed=passed,
+                failed=failed,
+                pending=pending,
+                skipped=skipped,
+                message=f"hard timeout {format_duration(config.timeout)} reached with {len(pending)} pending",
+            )
+
+        # 6. Stall detection (no state change for stall_timeout).
+        stalled_for = now - last_progress
+        if not waiting_to_appear and config.stall_timeout > 0 and stalled_for >= config.stall_timeout:
+            return WatchResult(
+                outcome="STALLED",
+                exit_code=EXIT_STALLED,
+                target_label=config.target_label,
+                elapsed_seconds=elapsed,
+                stalled_seconds=stalled_for,
+                total_unfiltered=len(snapshot.checks),
+                watched=watched,
+                passed=passed,
+                failed=failed,
+                pending=pending,
+                skipped=skipped,
+                message=f"no state change for {format_duration(stalled_for)} ({len(pending)} pending)",
+            )
+
+        _sleep_bounded(
+            interval=config.interval,
+            now=now,
+            start=start,
+            last_progress=last_progress,
+            timeout=config.timeout,
+            stall_timeout=config.stall_timeout if not waiting_to_appear else 0.0,
+            appear_deadline=(start + config.appear_timeout) if waiting_to_appear else None,
+            sleeper=sleeper,
+        )
+
+
+def _run_gh(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            ["gh", *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise PollError("`gh` CLI not found on PATH") from exc
+
+
+def make_pr_poller(
+    pr: str | None, repo: str | None, required: bool
+) -> Callable[[], PollSnapshot]:
+    cmd = ["pr", "checks"]
+    if pr:
+        cmd.append(pr)
+    if repo:
+        cmd.extend(["--repo", repo])
+    if required:
+        cmd.append("--required")
+    cmd.extend(["--json", "name,state,bucket,workflow,link,startedAt,completedAt"])
+
+    def poll() -> PollSnapshot:
+        proc = _run_gh(cmd)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()
+            if "no checks reported" in err.lower():
+                return PollSnapshot(checks=[])
+            raise PollError(err or f"gh pr checks exited {proc.returncode}")
+        try:
+            data = json.loads(proc.stdout or "[]")
+        except json.JSONDecodeError as exc:
+            raise PollError(f"invalid JSON from gh pr checks: {exc}") from exc
+        if not isinstance(data, list):
+            raise PollError("unexpected JSON payload from gh pr checks")
+        return PollSnapshot(checks=normalize_pr_checks(data))
+
+    return poll
+
+
+def make_run_poller(run_id: str, repo: str | None) -> Callable[[], PollSnapshot]:
+    cmd = ["run", "view", run_id]
+    if repo:
+        cmd.extend(["--repo", repo])
+    cmd.extend(["--json", "status,conclusion,workflowName,url,jobs"])
+
+    def poll() -> PollSnapshot:
+        proc = _run_gh(cmd)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()
+            raise PollError(err or f"gh run view exited {proc.returncode}")
+        try:
+            data = json.loads(proc.stdout or "{}")
+        except json.JSONDecodeError as exc:
+            raise PollError(f"invalid JSON from gh run view: {exc}") from exc
+        if not isinstance(data, dict):
+            raise PollError("unexpected JSON payload from gh run view")
+        return normalize_run_snapshot(data)
+
+    return poll
+
+
+def _format_check_lines(checks: Sequence[Check], max_items: int = 20) -> list[str]:
+    lines: list[str] = []
+    for check in checks[:max_items]:
+        wf = f" ({check.workflow})" if check.workflow else ""
+        lines.append(f"  - [{check.state}] {check.name}{wf}")
+        if check.link:
+            lines.append(f"    {check.link}")
+    if len(checks) > max_items:
+        lines.append(f"  ... and {len(checks) - max_items} more")
+    return lines
+
+
+def format_text(result: WatchResult) -> str:
+    lines = [
+        f"=== pr-watch: {result.outcome} (exit {result.exit_code}) ===",
+        f"Target:  {result.target_label}",
+        (
+            f"Elapsed: {format_duration(result.elapsed_seconds)} | "
+            f"Watched: {len(result.watched)}/{result.total_unfiltered} checks"
+        ),
+        (
+            f"Summary: {len(result.passed)} passed, {len(result.failed)} failed, "
+            f"{len(result.pending)} pending, {len(result.skipped)} skipped"
+        ),
+    ]
+    if result.message:
+        lines.append(f"Reason:  {result.message}")
+    if result.failed:
+        lines.append("")
+        lines.append("Failed / Cancelled:")
+        lines.extend(_format_check_lines(result.failed))
+    if result.pending:
+        lines.append("")
+        lines.append("Still Pending:")
+        lines.extend(_format_check_lines(result.pending))
+    return "\n".join(lines)
+
+
+def format_json(result: WatchResult) -> str:
+    def serialize(items: Sequence[Check]) -> list[dict[str, str]]:
+        return [
+            {
+                "name": c.name,
+                "bucket": c.bucket,
+                "state": c.state,
+                "workflow": c.workflow,
+                "link": c.link,
+                "startedAt": c.started_at,
+                "completedAt": c.completed_at,
+            }
+            for c in items
+        ]
+
+    payload = {
+        "outcome": result.outcome,
+        "exit_code": result.exit_code,
+        "target": result.target_label,
+        "elapsed_seconds": round(result.elapsed_seconds, 1),
+        "stalled_seconds": round(result.stalled_seconds, 1),
+        "reason": result.message,
+        "counts": {
+            "total_unfiltered": result.total_unfiltered,
+            "watched": len(result.watched),
+            "passed": len(result.passed),
+            "failed": len(result.failed),
+            "pending": len(result.pending),
+            "skipped": len(result.skipped),
+        },
+        "failed": serialize(result.failed),
+        "pending": serialize(result.pending),
+    }
+    return json.dumps(payload, indent=2)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="pr-watch",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Watch GitHub PR checks or a workflow run with a bounded, fail-fast\n"
+            "exit contract designed for background jobs (`hc run --bg`)."
+        ),
+        epilog=(
+            "Exit codes:\n"
+            "  0    All watched checks passed (or skipped)\n"
+            "  1    One or more watched checks failed or were cancelled\n"
+            "  2    Usage error, invalid regex, or persistent gh/API error\n"
+            "  3    No matching checks appeared within --appear-timeout\n"
+            "  124  Hard --timeout reached with checks still pending (check-in)\n"
+            "  125  --stall-timeout reached with no state progress (queued/stuck)\n"
+            "\n"
+            "Examples:\n"
+            "  pr-watch 15440 -R NVIDIA/NemoClaw\n"
+            "  pr-watch 15440 -R NVIDIA/NemoClaw --match 'dgx-(spark|station)-express' --min-matches 2\n"
+            "  pr-watch --run 50278070751 -R NVIDIA/NemoClaw --timeout 30m --stall-timeout 10m\n"
+        ),
+    )
+    parser.add_argument(
+        "pr",
+        nargs="?",
+        help="PR number, URL, or branch (default: current branch PR)",
+    )
+    parser.add_argument(
+        "--run",
+        dest="run_id",
+        help="Watch a specific GitHub Actions workflow run ID instead of a PR",
+    )
+    parser.add_argument(
+        "-R",
+        "--repo",
+        help="Target repository in OWNER/REPO format (passed to gh)",
+    )
+    parser.add_argument(
+        "--required",
+        action="store_true",
+        help="Only watch required PR checks (PR mode only)",
+    )
+    parser.add_argument(
+        "--match",
+        action="append",
+        default=[],
+        metavar="REGEX",
+        help="Only watch checks/jobs matching REGEX (repeatable, OR-matched)",
+    )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="REGEX",
+        help="Ignore checks/jobs matching REGEX (repeatable)",
+    )
+    parser.add_argument(
+        "--case-sensitive",
+        action="store_true",
+        help="Make --match/--exclude regexes case-sensitive (default: insensitive)",
+    )
+    parser.add_argument(
+        "--min-matches",
+        type=int,
+        default=1,
+        metavar="N",
+        help="Minimum watched checks that must appear before completion (default: 1)",
+    )
+    parser.add_argument(
+        "--fail-fast",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Exit immediately on first failed/cancelled check (default: enabled)",
+    )
+    parser.add_argument(
+        "--timeout",
+        default="20m",
+        metavar="DURATION",
+        help="Hard deadline before check-in exit 124 (default: 20m; 0 = unlimited)",
+    )
+    parser.add_argument(
+        "--stall-timeout",
+        default="10m",
+        metavar="DURATION",
+        help="Exit 125 if no watched check changes state for DURATION (default: 10m; 0 = disabled)",
+    )
+    parser.add_argument(
+        "--appear-timeout",
+        default="90s",
+        metavar="DURATION",
+        help="Wait for checks (or --match targets) to appear before exit 3 (default: 90s)",
+    )
+    parser.add_argument(
+        "--interval",
+        default="20s",
+        metavar="DURATION",
+        help="Poll interval (default: 20s)",
+    )
+    parser.add_argument(
+        "--max-errors",
+        type=int,
+        default=5,
+        metavar="N",
+        help="Consecutive gh errors before exiting 2 (default: 5)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit machine-readable JSON summary on exit",
+    )
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Suppress periodic progress lines (only print final summary)",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.run_id and args.pr:
+        parser.error("cannot specify both a PR argument and --run")
+    if args.run_id and args.required:
+        parser.error("--required is only valid in PR mode (not with --run)")
+    if args.min_matches < 1:
+        parser.error("--min-matches must be >= 1")
+    if args.max_errors < 1:
+        parser.error("--max-errors must be >= 1")
+
+    try:
+        timeout = parse_duration(args.timeout)
+        stall_timeout = parse_duration(args.stall_timeout)
+        appear_timeout = parse_duration(args.appear_timeout)
+        interval = parse_duration(args.interval)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    if interval <= 0:
+        parser.error("--interval must be > 0")
+
+    flags = 0 if args.case_sensitive else re.IGNORECASE
+    for pattern in (*args.match, *args.exclude):
+        try:
+            re.compile(pattern, flags)
+        except re.error as exc:
+            parser.error(f"invalid regex {pattern!r}: {exc}")
+
+    def _handle_signal(signum: int, _frame) -> None:
+        sig_name = signal.Signals(signum).name
+        print(f"\npr-watch interrupted by {sig_name}", file=sys.stderr)
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+
+    repo_suffix = f" ({args.repo})" if args.repo else ""
+    if args.run_id:
+        target_label = f"Run #{args.run_id}{repo_suffix}"
+        poller = make_run_poller(args.run_id, args.repo)
+        is_run_mode = True
+    else:
+        pr_part = f"PR {args.pr}" if args.pr else "PR (current branch)"
+        target_label = f"{pr_part}{repo_suffix}"
+        poller = make_pr_poller(args.pr, args.repo, args.required)
+        is_run_mode = False
+
+    config = WatchConfig(
+        target_label=target_label,
+        is_run_mode=is_run_mode,
+        match_patterns=args.match,
+        exclude_patterns=args.exclude,
+        case_sensitive=args.case_sensitive,
+        min_matches=args.min_matches,
+        fail_fast=args.fail_fast,
+        timeout=timeout,
+        stall_timeout=stall_timeout,
+        appear_timeout=appear_timeout,
+        interval=interval,
+        max_errors=args.max_errors,
+        quiet=args.quiet or args.json_output,
+    )
+
+    result = watch_loop(poller=poller, config=config)
+    if args.json_output:
+        print(format_json(result))
+    else:
+        print(format_text(result))
+    return result.exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
