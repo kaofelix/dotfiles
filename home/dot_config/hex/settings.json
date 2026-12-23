@@ -1,7 +1,9 @@
 {
+  "dictation_hotkey": "option+space",
   "recording_audio_behavior": "pause_media",
+  "release_microphone_while_idle": true,
   "show_dock_icon": false,
-  "labs.notch_indicator": true,
+  "sound_theme": "soft",
   "labs.drop_transcribe": true,
   "labs.tech_words": true
 }
