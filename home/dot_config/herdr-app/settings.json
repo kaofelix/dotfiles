@@ -10,6 +10,7 @@
     "light": "paper",
     "dark": "nord"
   },
+  "option_as_alt": "left",
   "layouts": {
     "main": {
       "sidebar_button": "hide",
