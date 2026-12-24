@@ -4,7 +4,7 @@
     "pr": "",
     "sessionUrl": false
   },
-  "model": "opus",
+  "model": "opus[1m]",
   "permissions": {
     "deny": [
       "Bash(find / *)",
@@ -43,5 +43,6 @@
   "awaySummaryEnabled": false,
   "theme": "auto",
   "autoCompactEnabled": true,
-  "tui": "fullscreen"
+  "tui": "fullscreen",
+  "skipWorkflowUsageWarning": true
 }
