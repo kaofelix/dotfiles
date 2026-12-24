@@ -31,6 +31,9 @@ if OS.mac?
   cask "obsidian"
   cask "vivaldi"
 
+  tap "anomalyco/tap"
+  cask "anomalyco/tap/hex"
+
   tap "d12frosted/emacs-plus"
   cask "emacs-plus-app@master"
 end
